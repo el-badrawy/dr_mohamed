@@ -26,12 +26,18 @@ export function getDbMode() {
   return isSupabase ? 'supabase' : 'sqlite'
 }
 
-function getLocalTodayString() {
-  const now = new Date()
-  const y = now.getFullYear()
-  const m = String(now.getMonth() + 1).padStart(2, '0')
-  const d = String(now.getDate()).padStart(2, '0')
-  return `${y}-${m}-${d}`
+function getLocalTodayString(offsetDays = 0) {
+  const target = new Date(Date.now() + offsetDays * 86400000)
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Riyadh',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(target)
+
+  const map = {}
+  for (const p of parts) map[p.type] = p.value
+  return `${map.year}-${map.month}-${map.day}`
 }
 
 function formatApptRow(row, serviceMap) {

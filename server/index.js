@@ -24,12 +24,30 @@ function minutesToTime(totalMinutes) {
   return `${h}:${m}`;
 }
 
-function getLocalTodayString() {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, "0");
-  const d = String(now.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
+const CLINIC_TIMEZONE = "Asia/Riyadh";
+
+function getRiyadhNow() {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: CLINIC_TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(new Date());
+
+  const map = {};
+  for (const p of parts) {
+    map[p.type] = p.value;
+  }
+  const hour = Number(map.hour) === 24 ? 0 : Number(map.hour);
+  const minute = Number(map.minute);
+
+  return {
+    todayStr: `${map.year}-${map.month}-${map.day}`,
+    currentMinutes: hour * 60 + minute,
+  };
 }
 
 function isValidDateStr(dateStr) {
@@ -90,9 +108,7 @@ async function computeSlotsForDate(dateStr) {
 
   const bookedTimes = await store.getBookedTimesForDate(dateStr);
   const bookedSet = new Set(bookedTimes);
-  const todayStr = getLocalTodayString();
-  const now = new Date();
-  const currentMinutes = now.getHours() * 60 + now.getMinutes();
+const { todayStr, currentMinutes } = getRiyadhNow();
   const startMin = timeToMinutes(workStart);
   let endMin = timeToMinutes(workEnd);
   if (endMin <= startMin) {
@@ -382,8 +398,7 @@ app.delete("/api/portfolio/:id", requireAdmin, async (req, res, next) => {
 
 app.get("/api/slots", async (req, res, next) => {
   try {
-    const dateStr = String(req.query.date || getLocalTodayString());
-    if (!isValidDateStr(dateStr)) {
+const dateStr = String(req.query.date || getRiyadhNow().todayStr);    if (!isValidDateStr(dateStr)) {
       return res.status(400).json({ error: "INVALID_DATE" });
     }
     res.json(await computeSlotsForDate(dateStr));
