@@ -541,11 +541,30 @@ app.get("/api/stats", requireAdmin, async (_req, res, next) => {
   }
 });
 
-if (existsSync(DIST_DIR)) {
-  app.use(express.static(DIST_DIR));
-  app.get("/{*splat}", (req, res, next) => {
-    if (req.path.startsWith("/api")) return next();
-    res.sendFile(join(DIST_DIR, "index.html"));
+if (!process.env.VERCEL) {
+  if (existsSync(DIST_DIR)) {
+    app.use(express.static(DIST_DIR));
+    app.get("/{*splat}", (req, res, next) => {
+      if (req.path.startsWith("/api")) return next();
+      res.sendFile(join(DIST_DIR, "index.html"));
+    });
+  }
+
+  const server = app.listen(PORT, () => {
+    console.log(
+      `Dr. Mohamed El-Badrawy Clinic API (${store.getDbMode()}) running on http://localhost:${PORT}`,
+    );
+  });
+
+  server.on("error", (err) => {
+    if (err.code === "EADDRINUSE") {
+      console.error(
+        `Port ${PORT} is already in use. Stop the existing process first.`,
+      );
+    } else {
+      console.error("Server error:", err);
+    }
+    process.exit(1);
   });
 }
 
@@ -554,19 +573,4 @@ app.use((err, _req, res, _next) => {
   res.status(500).json({ error: "INTERNAL_ERROR" });
 });
 
-const server = app.listen(PORT, () => {
-  console.log(
-    `Dr. Mohamed El-Badrawy Clinic API (${store.getDbMode()}) running on http://localhost:${PORT}`,
-  );
-});
-
-server.on("error", (err) => {
-  if (err.code === "EADDRINUSE") {
-    console.error(
-      `Port ${PORT} is already in use. Stop the existing process first.`,
-    );
-  } else {
-    console.error("Server error:", err);
-  }
-  process.exit(1);
-});
+export default app;
