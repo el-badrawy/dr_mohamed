@@ -1,0 +1,16 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Cairo", "Plus Jakarta Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --color-clinic-50: #f0f9ff;
+  --color-clinic-100: #e0f2fe;
+  --color-clinic-500: #0ea5e9;
+  --color-clinic-600: #0284c7;
+  --color-clinic-700: #0369a1;
+  --color-teal-500: #14b8a6;
+  --color-teal-600: #0d9488;
+}
+
+html {
+  scroll-behavior: smooth;
+}

@@ -1,0 +1,2924 @@
+﻿
+=== server/store.js ===
+import { createClient } from '@supabase/supabase-js'
+
+const supabaseUrl = process.env.SUPABASE_URL?.trim() || ''
+const supabaseKey =
+  process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
+  process.env.SUPABASE_ANON_KEY?.trim() ||
+  ''
+
+const isSupabase = Boolean(supabaseUrl && supabaseKey)
+const supabase = isSupabase
+  ? createClient(supabaseUrl, supabaseKey, {
+      auth: { persistSession: false },
+    })
+  : null
+
+let sqliteDb = null
+let getSqliteSettingsMap = null
+
+if (!isSupabase) {
+  const localDb = await import('./db.js')
+  sqliteDb = localDb.db
+  getSqliteSettingsMap = localDb.getSettingsMap
+}
+
+export function getDbMode() {
+  return isSupabase ? 'supabase' : 'sqlite'
+}
+
+function getLocalTodayString() {
+  const now = new Date()
+  const y = now.getFullYear()
+  const m = String(now.getMonth() + 1).padStart(2, '0')
+  const d = String(now.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
+function formatApptRow(row, serviceMap) {
+  const srv = row.services || serviceMap?.get(Number(row.service_id)) || {}
+  return {
+    id: Number(row.id),
+    ticket_code: row.ticket_code,
+    patient_name: row.patient_name,
+    patient_phone: row.patient_phone,
+    patient_email: row.patient_email || '',
+    service_id: Number(row.service_id),
+    appointment_date: row.appointment_date,
+    appointment_time: row.appointment_time,
+    status: row.status,
+    notes: row.notes || '',
+    created_at: row.created_at,
+    service_name_ar: row.service_name_ar || srv.name_ar || '',
+    service_name_en: row.service_name_en || srv.name_en || '',
+    price_egp: Number(row.price_egp ?? srv.price_egp ?? 0),
+    duration_min: Number(row.duration_min ?? srv.duration_min ?? 30),
+  }
+}
+
+export async function getSettings() {
+  if (!isSupabase) {
+    return getSqliteSettingsMap()
+  }
+  const { data, error } = await supabase.from('clinic_settings').select('key, value')
+  if (error) throw error
+  const map = {}
+  for (const row of data || []) {
+    map[row.key] = row.value
+  }
+  return map
+}
+
+export async function upsertSettings(entries) {
+  if (!isSupabase) {
+    const upsert = sqliteDb.prepare(
+      'INSERT INTO clinic_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+    )
+    for (const [key, value] of entries) {
+      upsert.run(key, value)
+    }
+    return getSettings()
+  }
+
+  const rows = entries.map(([key, value]) => ({ key, value }))
+  if (rows.length > 0) {
+    const { error } = await supabase
+      .from('clinic_settings')
+      .upsert(rows, { onConflict: 'key' })
+    if (error) throw error
+  }
+  return getSettings()
+}
+
+export async function listServices(includeInactive = false) {
+  if (!isSupabase) {
+    return includeInactive
+      ? sqliteDb.prepare('SELECT * FROM services ORDER BY id ASC').all()
+      : sqliteDb.prepare('SELECT * FROM services WHERE active = 1 ORDER BY id ASC').all()
+  }
+
+  let q = supabase.from('services').select('*').order('id', { ascending: true })
+  if (!includeInactive) q = q.eq('active', 1)
+  const { data, error } = await q
+  if (error) throw error
+  return data || []
+}
+
+export async function getActiveServiceById(id) {
+  if (!isSupabase) {
+    return sqliteDb.prepare('SELECT * FROM services WHERE id = ? AND active = 1').get(Number(id))
+  }
+  const { data, error } = await supabase
+    .from('services')
+    .select('*')
+    .eq('id', Number(id))
+    .eq('active', 1)
+    .maybeSingle()
+  if (error) throw error
+  return data
+}
+
+export async function createService(payload) {
+  if (!isSupabase) {
+    const info = sqliteDb
+      .prepare(
+        `INSERT INTO services (name_ar, name_en, description_ar, description_en, duration_min, price_egp, active)
+         VALUES (?, ?, ?, ?, ?, ?, 1)`
+      )
+      .run(
+        payload.name_ar,
+        payload.name_en,
+        payload.description_ar,
+        payload.description_en,
+        payload.duration_min,
+        payload.price_egp
+      )
+    return sqliteDb.prepare('SELECT * FROM services WHERE id = ?').get(info.lastInsertRowid)
+  }
+
+  const { data, error } = await supabase
+    .from('services')
+    .insert({ ...payload, active: 1 })
+    .select('*')
+    .single()
+  if (error) throw error
+  return data
+}
+
+export async function updateService(id, patch) {
+  if (!isSupabase) {
+    const existing = sqliteDb.prepare('SELECT * FROM services WHERE id = ?').get(Number(id))
+    if (!existing) return null
+    const updated = {
+      name_ar: patch.name_ar ?? existing.name_ar,
+      name_en: patch.name_en ?? existing.name_en,
+      description_ar: patch.description_ar ?? existing.description_ar,
+      description_en: patch.description_en ?? existing.description_en,
+      duration_min: patch.duration_min ?? existing.duration_min,
+      price_egp: patch.price_egp ?? existing.price_egp,
+      active: patch.active !== undefined ? (patch.active ? 1 : 0) : existing.active,
+    }
+    sqliteDb
+      .prepare(
+        `UPDATE services
+         SET name_ar = ?, name_en = ?, description_ar = ?, description_en = ?, duration_min = ?, price_egp = ?, active = ?
+         WHERE id = ?`
+      )
+      .run(
+        updated.name_ar,
+        updated.name_en,
+        updated.description_ar,
+        updated.description_en,
+        updated.duration_min,
+        updated.price_egp,
+        updated.active,
+        Number(id)
+      )
+    return sqliteDb.prepare('SELECT * FROM services WHERE id = ?').get(Number(id))
+  }
+
+  const { data: existing, error: fetchErr } = await supabase
+    .from('services')
+    .select('*')
+    .eq('id', Number(id))
+    .maybeSingle()
+  if (fetchErr) throw fetchErr
+  if (!existing) return null
+
+  const updateFields = { ...patch }
+  if (updateFields.active !== undefined) {
+    updateFields.active = updateFields.active ? 1 : 0
+  }
+
+  const { data, error } = await supabase
+    .from('services')
+    .update(updateFields)
+    .eq('id', Number(id))
+    .select('*')
+    .single()
+  if (error) throw error
+  return data
+}
+
+export async function deleteService(id) {
+  const numId = Number(id)
+  if (!isSupabase) {
+    const used = sqliteDb
+      .prepare('SELECT COUNT(*) AS count FROM appointments WHERE service_id = ?')
+      .get(numId).count
+    if (used > 0) {
+      const err = new Error('SERVICE_IN_USE')
+      err.code = 'SERVICE_IN_USE'
+      throw err
+    }
+    const info = sqliteDb.prepare('DELETE FROM services WHERE id = ?').run(numId)
+    return info.changes > 0
+  }
+
+  const { count, error: countErr } = await supabase
+    .from('appointments')
+    .select('id', { count: 'exact', head: true })
+    .eq('service_id', numId)
+  if (countErr) throw countErr
+  if ((count || 0) > 0) {
+    const err = new Error('SERVICE_IN_USE')
+    err.code = 'SERVICE_IN_USE'
+    throw err
+  }
+
+  const { data, error } = await supabase
+    .from('services')
+    .delete()
+    .eq('id', numId)
+    .select('id')
+  if (error) throw error
+  return (data || []).length > 0
+}
+
+export async function getBookedTimesForDate(dateStr) {
+  if (!isSupabase) {
+    const rows = sqliteDb
+      .prepare(
+        `SELECT appointment_time FROM appointments
+         WHERE appointment_date = ? AND status IN ('pending', 'confirmed')`
+      )
+      .all(dateStr)
+    return rows.map((r) => r.appointment_time)
+  }
+
+  const { data, error } = await supabase
+    .from('appointments')
+    .select('appointment_time')
+    .eq('appointment_date', dateStr)
+    .in('status', ['pending', 'confirmed'])
+  if (error) throw error
+  return (data || []).map((r) => r.appointment_time)
+}
+
+async function getActiveDayAppointments(dateStr) {
+  if (!isSupabase) {
+    return sqliteDb
+      .prepare(
+        `SELECT a.id, a.appointment_time, s.duration_min
+         FROM appointments a
+         JOIN services s ON s.id = a.service_id
+         WHERE a.appointment_date = ? AND a.status IN ('pending', 'confirmed')
+         ORDER BY a.appointment_time ASC, a.id ASC`
+      )
+      .all(dateStr)
+  }
+
+  const { data, error } = await supabase
+    .from('appointments')
+    .select('id, appointment_time, services(duration_min)')
+    .eq('appointment_date', dateStr)
+    .in('status', ['pending', 'confirmed'])
+    .order('appointment_time', { ascending: true })
+    .order('id', { ascending: true })
+  if (error) throw error
+  return (data || []).map((row) => ({
+    id: Number(row.id),
+    appointment_time: row.appointment_time,
+    duration_min: Number(row.services?.duration_min ?? 30),
+  }))
+}
+
+export async function attachQueueInfo(appt) {
+  if (!appt) return null
+  const activeList = await getActiveDayAppointments(appt.appointment_date)
+  const totalDayQueue = activeList.length
+
+  if (appt.status !== 'pending' && appt.status !== 'confirmed') {
+    return {
+      ...appt,
+      turns_ahead: 0,
+      queue_position: null,
+      total_day_queue: totalDayQueue,
+      estimated_wait_min: 0,
+    }
+  }
+
+  const idx = activeList.findIndex((item) => Number(item.id) === Number(appt.id))
+  const turnsAhead = idx >= 0 ? idx : 0
+  const estimatedWait = activeList
+    .slice(0, turnsAhead)
+    .reduce((sum, item) => sum + (Number(item.duration_min) || 30), 0)
+
+  return {
+    ...appt,
+    turns_ahead: turnsAhead,
+    queue_position: turnsAhead + 1,
+    total_day_queue: totalDayQueue,
+    estimated_wait_min: estimatedWait,
+  }
+}
+
+export async function ticketExists(ticketCode) {
+  if (!isSupabase) {
+    return Boolean(
+      sqliteDb.prepare('SELECT id FROM appointments WHERE ticket_code = ?').get(ticketCode)
+    )
+  }
+  const { data, error } = await supabase
+    .from('appointments')
+    .select('id')
+    .eq('ticket_code', ticketCode)
+    .maybeSingle()
+  if (error) throw error
+  return Boolean(data)
+}
+
+export async function createAppointment(payload) {
+  if (!isSupabase) {
+    try {
+      const info = sqliteDb
+        .prepare(
+          `INSERT INTO appointments (ticket_code, patient_name, patient_phone, patient_email, service_id, appointment_date, appointment_time, status, notes)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          payload.ticket_code,
+          payload.patient_name,
+          payload.patient_phone,
+          payload.patient_email,
+          payload.service_id,
+          payload.appointment_date,
+          payload.appointment_time,
+          payload.status,
+          payload.notes
+        )
+
+      const created = sqliteDb
+        .prepare(
+          `SELECT a.*, s.name_ar AS service_name_ar, s.name_en AS service_name_en, s.price_egp, s.duration_min
+           FROM appointments a
+           JOIN services s ON s.id = a.service_id
+           WHERE a.id = ?`
+        )
+        .get(info.lastInsertRowid)
+      return attachQueueInfo(formatApptRow(created))
+    } catch (err) {
+      if (String(err.message).includes('UNIQUE')) {
+        const conflict = new Error('SLOT_ALREADY_BOOKED')
+        conflict.code = 'SLOT_ALREADY_BOOKED'
+        throw conflict
+      }
+      throw err
+    }
+  }
+
+  const { data, error } = await supabase
+    .from('appointments')
+    .insert(payload)
+    .select('*, services(name_ar, name_en, price_egp, duration_min)')
+    .single()
+  if (error) {
+    if (error.code === '23505') {
+      const conflict = new Error('SLOT_ALREADY_BOOKED')
+      conflict.code = 'SLOT_ALREADY_BOOKED'
+      throw conflict
+    }
+    throw error
+  }
+  return attachQueueInfo(formatApptRow(data))
+}
+
+export async function trackAppointments({ query = '', ticket = '', phone = '' }) {
+  const rawQuery = String(query || ticket || phone || '').trim()
+  if (!rawQuery) return []
+
+  const cleanUpper = rawQuery.toUpperCase()
+  const digits = rawQuery.replace(/\D/g, '')
+  const looksLikeTicket = cleanUpper.startsWith('DRM-') || /[A-Z]/.test(cleanUpper)
+
+  let rows = []
+  if (!isSupabase) {
+    if (looksLikeTicket) {
+      rows = sqliteDb
+        .prepare(
+          `SELECT a.*, s.name_ar AS service_name_ar, s.name_en AS service_name_en, s.price_egp, s.duration_min
+           FROM appointments a
+           JOIN services s ON s.id = a.service_id
+           WHERE UPPER(a.ticket_code) = ?
+           ORDER BY a.appointment_date DESC, a.id DESC`
+        )
+        .all(cleanUpper)
+    } else {
+      const phoneNeedle = digits || rawQuery
+      const last9 = phoneNeedle.length >= 9 ? phoneNeedle.slice(-9) : phoneNeedle
+      rows = sqliteDb
+        .prepare(
+          `SELECT a.*, s.name_ar AS service_name_ar, s.name_en AS service_name_en, s.price_egp, s.duration_min
+           FROM appointments a
+           JOIN services s ON s.id = a.service_id
+           WHERE a.patient_phone = ? OR a.patient_phone LIKE ? OR UPPER(a.ticket_code) = ?
+           ORDER BY
+             CASE WHEN a.status IN ('pending', 'confirmed') THEN 0 ELSE 1 END,
+             a.appointment_date ASC,
+             a.appointment_time ASC,
+             a.id DESC`
+        )
+        .all(phoneNeedle, `%${last9}%`, cleanUpper)
+    }
+  } else {
+    let q = supabase
+      .from('appointments')
+      .select('*, services(name_ar, name_en, price_egp, duration_min)')
+    if (looksLikeTicket) {
+      q = q.ilike('ticket_code', cleanUpper)
+    } else {
+      const phoneNeedle = digits || rawQuery
+      const last9 = phoneNeedle.length >= 9 ? phoneNeedle.slice(-9) : phoneNeedle
+      q = q.or(`patient_phone.ilike.%${last9}%,ticket_code.ilike.${cleanUpper}`)
+    }
+    const { data, error } = await q.order('appointment_date', { ascending: true }).order('appointment_time', { ascending: true })
+    if (error) throw error
+    rows = (data || []).map((r) => formatApptRow(r))
+    rows.sort((a, b) => {
+      const aActive = a.status === 'pending' || a.status === 'confirmed' ? 0 : 1
+      const bActive = b.status === 'pending' || b.status === 'confirmed' ? 0 : 1
+      if (aActive !== bActive) return aActive - bActive
+      return `${a.appointment_date} ${a.appointment_time}`.localeCompare(
+        `${b.appointment_date} ${b.appointment_time}`
+      )
+    })
+  }
+
+  return Promise.all(rows.map((r) => attachQueueInfo(formatApptRow(r))))
+}
+
+export async function listAppointments({ date, status, search } = {}) {
+  if (!isSupabase) {
+    let query = `
+      SELECT a.*, s.name_ar AS service_name_ar, s.name_en AS service_name_en, s.price_egp, s.duration_min
+      FROM appointments a
+      JOIN services s ON s.id = a.service_id
+      WHERE 1 = 1
+    `
+    const params = []
+    if (date) {
+      query += ' AND a.appointment_date = ?'
+      params.push(String(date))
+    }
+    if (status && status !== 'all') {
+      query += ' AND a.status = ?'
+      params.push(String(status))
+    }
+    if (search) {
+      const q = `%${String(search).trim()}%`
+      query += ' AND (a.patient_name LIKE ? OR a.patient_phone LIKE ? OR a.ticket_code LIKE ?)'
+      params.push(q, q, q)
+    }
+    query += ' ORDER BY a.appointment_date DESC, a.appointment_time ASC, a.id DESC'
+    return sqliteDb.prepare(query).all(...params).map((r) => formatApptRow(r))
+  }
+
+  let q = supabase
+    .from('appointments')
+    .select('*, services(name_ar, name_en, price_egp, duration_min)')
+  if (date) q = q.eq('appointment_date', String(date))
+  if (status && status !== 'all') q = q.eq('status', String(status))
+  if (search) {
+    const s = String(search).trim()
+    q = q.or(`patient_name.ilike.%${s}%,patient_phone.ilike.%${s}%,ticket_code.ilike.%${s}%`)
+  }
+  const { data, error } = await q
+    .order('appointment_date', { ascending: false })
+    .order('appointment_time', { ascending: true })
+    .order('id', { ascending: false })
+  if (error) throw error
+  return (data || []).map((r) => formatApptRow(r))
+}
+
+export async function updateAppointment(id, patch) {
+  const numId = Number(id)
+  if (!isSupabase) {
+    const existing = sqliteDb.prepare('SELECT * FROM appointments WHERE id = ?').get(numId)
+    if (!existing) return null
+    try {
+      sqliteDb
+        .prepare(
+          `UPDATE appointments
+           SET status = ?, appointment_date = ?, appointment_time = ?, notes = ?
+           WHERE id = ?`
+        )
+        .run(
+          patch.status ?? existing.status,
+          patch.appointment_date ?? existing.appointment_date,
+          patch.appointment_time ?? existing.appointment_time,
+          patch.notes ?? existing.notes,
+          numId
+        )
+      const updated = sqliteDb
+        .prepare(
+          `SELECT a.*, s.name_ar AS service_name_ar, s.name_en AS service_name_en, s.price_egp, s.duration_min
+           FROM appointments a
+           JOIN services s ON s.id = a.service_id
+           WHERE a.id = ?`
+        )
+        .get(numId)
+      return formatApptRow(updated)
+    } catch (err) {
+      if (String(err.message).includes('UNIQUE')) {
+        const conflict = new Error('SLOT_ALREADY_BOOKED')
+        conflict.code = 'SLOT_ALREADY_BOOKED'
+        throw conflict
+      }
+      throw err
+    }
+  }
+
+  const { data: existing, error: fetchErr } = await supabase
+    .from('appointments')
+    .select('*')
+    .eq('id', numId)
+    .maybeSingle()
+  if (fetchErr) throw fetchErr
+  if (!existing) return null
+
+  const { data, error } = await supabase
+    .from('appointments')
+    .update({
+      status: patch.status ?? existing.status,
+      appointment_date: patch.appointment_date ?? existing.appointment_date,
+      appointment_time: patch.appointment_time ?? existing.appointment_time,
+      notes: patch.notes ?? existing.notes,
+    })
+    .eq('id', numId)
+    .select('*, services(name_ar, name_en, price_egp, duration_min)')
+    .single()
+  if (error) {
+    if (error.code === '23505') {
+      const conflict = new Error('SLOT_ALREADY_BOOKED')
+      conflict.code = 'SLOT_ALREADY_BOOKED'
+      throw conflict
+    }
+    throw error
+  }
+  return formatApptRow(data)
+}
+
+export async function deleteAppointment(id) {
+  const numId = Number(id)
+  if (!isSupabase) {
+    const info = sqliteDb.prepare('DELETE FROM appointments WHERE id = ?').run(numId)
+    return info.changes > 0
+  }
+  const { data, error } = await supabase
+    .from('appointments')
+    .delete()
+    .eq('id', numId)
+    .select('id')
+  if (error) throw error
+  return (data || []).length > 0
+}
+
+export async function getStats() {
+  const today = getLocalTodayString()
+  const [services, appointments] = await Promise.all([
+    listServices(true),
+    listAppointments(),
+  ])
+
+  const totalCount = appointments.length
+  const todayCount = appointments.filter(
+    (a) => a.appointment_date === today && a.status !== 'cancelled'
+  ).length
+  const pendingCount = appointments.filter((a) => a.status === 'pending').length
+  const confirmedCount = appointments.filter((a) => a.status === 'confirmed').length
+  const completedCount = appointments.filter((a) => a.status === 'completed').length
+  const cancelledCount = appointments.filter((a) => a.status === 'cancelled').length
+  const expectedRevenue = appointments
+    .filter((a) => a.status === 'confirmed' || a.status === 'completed')
+    .reduce((sum, a) => sum + (Number(a.price_egp) || 0), 0)
+
+  const byService = services
+    .map((s) => ({
+      id: s.id,
+      name_ar: s.name_ar,
+      name_en: s.name_en,
+      count: appointments.filter(
+        (a) => Number(a.service_id) === Number(s.id) && a.status !== 'cancelled'
+      ).length,
+    }))
+    .sort((a, b) => b.count - a.count || a.id - b.id)
+
+  const dailyTrend = []
+  for (let i = 0; i < 7; i++) {
+    const d = new Date()
+    d.setDate(d.getDate() + i)
+    const y = d.getFullYear()
+    const m = String(d.getMonth() + 1).padStart(2, '0')
+    const day = String(d.getDate()).padStart(2, '0')
+    const dateStr = `${y}-${m}-${day}`
+    dailyTrend.push({
+      date: dateStr,
+      count: appointments.filter(
+        (a) => a.appointment_date === dateStr && a.status !== 'cancelled'
+      ).length,
+    })
+  }
+
+  return {
+    today,
+    totalCount,
+    todayCount,
+    pendingCount,
+    confirmedCount,
+    completedCount,
+    cancelledCount,
+    expectedRevenue,
+    byService,
+    dailyTrend,
+  }
+}
+
+export async function listPortfolioCases() {
+  if (!isSupabase) {
+    return sqliteDb.prepare('SELECT * FROM portfolio_cases ORDER BY id DESC').all()
+  }
+  const { data, error } = await supabase
+    .from('portfolio_cases')
+    .select('*')
+    .order('id', { ascending: false })
+  if (error) throw error
+  return data || []
+}
+
+export async function createPortfolioCase(payload) {
+  if (!isSupabase) {
+    const info = sqliteDb
+      .prepare(
+        `INSERT INTO portfolio_cases (title_ar, title_en, category, description_ar, description_en, before_image_url, after_image_url, duration_text_ar, duration_text_en)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        payload.title_ar,
+        payload.title_en,
+        payload.category,
+        payload.description_ar,
+        payload.description_en,
+        payload.before_image_url,
+        payload.after_image_url,
+        payload.duration_text_ar,
+        payload.duration_text_en
+      )
+    return sqliteDb
+      .prepare('SELECT * FROM portfolio_cases WHERE id = ?')
+      .get(info.lastInsertRowid)
+  }
+
+  const { data, error } = await supabase
+    .from('portfolio_cases')
+    .insert(payload)
+    .select('*')
+    .single()
+  if (error) throw error
+  return data
+}
+
+export async function updatePortfolioCase(id, patch) {
+  const numId = Number(id)
+  if (!isSupabase) {
+    const existing = sqliteDb
+      .prepare('SELECT * FROM portfolio_cases WHERE id = ?')
+      .get(numId)
+    if (!existing) return null
+    sqliteDb
+      .prepare(
+        `UPDATE portfolio_cases
+         SET title_ar = ?, title_en = ?, category = ?, description_ar = ?, description_en = ?, before_image_url = ?, after_image_url = ?, duration_text_ar = ?, duration_text_en = ?
+         WHERE id = ?`
+      )
+      .run(
+        patch.title_ar ?? existing.title_ar,
+        patch.title_en ?? existing.title_en,
+        patch.category ?? existing.category,
+        patch.description_ar ?? existing.description_ar,
+        patch.description_en ?? existing.description_en,
+        patch.before_image_url ?? existing.before_image_url,
+        patch.after_image_url ?? existing.after_image_url,
+        patch.duration_text_ar ?? existing.duration_text_ar,
+        patch.duration_text_en ?? existing.duration_text_en,
+        numId
+      )
+    return sqliteDb.prepare('SELECT * FROM portfolio_cases WHERE id = ?').get(numId)
+  }
+
+  const { data, error } = await supabase
+    .from('portfolio_cases')
+    .update(patch)
+    .eq('id', numId)
+    .select('*')
+    .maybeSingle()
+  if (error) throw error
+  return data
+}
+
+export async function deletePortfolioCase(id) {
+  const numId = Number(id)
+  if (!isSupabase) {
+    const info = sqliteDb.prepare('DELETE FROM portfolio_cases WHERE id = ?').run(numId)
+    return info.changes > 0
+  }
+  const { data, error } = await supabase
+    .from('portfolio_cases')
+    .delete()
+    .eq('id', numId)
+    .select('id')
+  if (error) throw error
+  return (data || []).length > 0
+}
+
+function normalizeSaudiPhone(phone) {
+  const digits = String(phone || '').replace(/\D/g, '')
+  if (!digits) return ''
+  if (digits.startsWith('05') && digits.length === 10) return `966${digits.slice(1)}`
+  if (digits.startsWith('5') && digits.length === 9) return `966${digits}`
+  if (digits.startsWith('00')) return digits.slice(2)
+  return digits
+}
+
+async function sendAutoWhatsApp(phone, message) {
+  const apiUrl = process.env.WHATSAPP_API_URL?.trim()
+  const apiToken = process.env.WHATSAPP_API_TOKEN?.trim()
+  if (!apiUrl || !apiToken) return false
+
+  const to = normalizeSaudiPhone(phone)
+  if (!to) return false
+
+  try {
+    const res = await fetch(apiUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: apiToken, to, body: message }),
+    })
+    return res.ok
+  } catch (err) {
+    console.error('WhatsApp API send error:', err)
+    return false
+  }
+}
+
+export async function checkAndNotifyQueueTurns(dateStr) {
+  // إرسال تنبيهات الدور لحجوزات اليوم الحالي فقط
+  if (dateStr !== getLocalTodayString()) return []
+
+  let activeAppts = []
+  if (!isSupabase) {
+    activeAppts = sqliteDb
+      .prepare(
+        `SELECT id, ticket_code, patient_name, patient_phone, appointment_time, last_notified_turn
+         FROM appointments
+         WHERE appointment_date = ? AND status IN ('pending', 'confirmed')
+         ORDER BY appointment_time ASC, id ASC`
+      )
+      .all(dateStr)
+  } else {
+    const { data, error } = await supabase
+      .from('appointments')
+      .select('id, ticket_code, patient_name, patient_phone, appointment_time, last_notified_turn')
+      .eq('appointment_date', dateStr)
+      .in('status', ['pending', 'confirmed'])
+      .order('appointment_time', { ascending: true })
+      .order('id', { ascending: true })
+    if (error) throw error
+    activeAppts = data || []
+  }
+
+  const alerts = []
+
+  for (let i = 0; i < activeAppts.length; i++) {
+    const turnsAhead = i // 0 = داخل العيادة/التالي، 1 = أمامه واحد، 2 = أمامه اتنين
+    if (turnsAhead !== 1 && turnsAhead !== 2) continue
+
+    const appt = activeAppts[i]
+    if (Number(appt.last_notified_turn) === turnsAhead) continue
+
+    if (!isSupabase) {
+      sqliteDb
+        .prepare('UPDATE appointments SET last_notified_turn = ? WHERE id = ?')
+        .run(turnsAhead, Number(appt.id))
+    } else {
+      await supabase
+        .from('appointments')
+        .update({ last_notified_turn: turnsAhead })
+        .eq('id', Number(appt.id))
+    }
+
+    const message =
+      turnsAhead === 1
+        ? `مرحباً ${appt.patient_name}، تنبيه من عيادة د. محمد البدراوي للأسنان: متبقي أمامك دور واحد (1) فقط وأنت التالي! يرجى التواجد في الاستقبال الآن. رقم التذكرة: ${appt.ticket_code}`
+        : `مرحباً ${appt.patient_name}، تذكير من عيادة د. محمد البدراوي للأسنان: متبقي أمامك دوران (2) فقط. نرجو التوجه للعيادة والاستعداد. رقم التذكرة: ${appt.ticket_code}`
+
+    const autoSent = await sendAutoWhatsApp(appt.patient_phone, message)
+
+    alerts.push({
+      id: Number(appt.id),
+      ticket_code: appt.ticket_code,
+      patient_name: appt.patient_name,
+      patient_phone: appt.patient_phone,
+      turns_ahead: turnsAhead,
+      message,
+      autoSent,
+    })
+  }
+
+  return alerts
+}
+
+=== server/index.js ===
+import "dotenv/config";
+import express from "express";
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import * as store from "./store.js";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const DIST_DIR = join(__dirname, "..", "dist");
+
+const app = express();
+const PORT = Number(process.env.PORT) || 4000;
+
+app.use(express.json({ limit: "10mb" }));
+
+function timeToMinutes(hhmm) {
+  const [h, m] = String(hhmm).split(":").map(Number);
+  return h * 60 + m;
+}
+
+function minutesToTime(totalMinutes) {
+  const h = String(Math.floor(totalMinutes / 60)).padStart(2, "0");
+  const m = String(totalMinutes % 60).padStart(2, "0");
+  return `${h}:${m}`;
+}
+
+function getLocalTodayString() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function isValidDateStr(dateStr) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(dateStr);
+}
+
+function getDayOfWeek(dateStr) {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  return new Date(y, m - 1, d).getDay();
+}
+
+function generateTicketCode() {
+  const rand = Math.floor(1000 + Math.random() * 9000);
+  const suffix = String(Date.now()).slice(-3);
+  return `DRM-${rand}${suffix}`;
+}
+
+async function requireAdmin(req, res, next) {
+  try {
+    const pin = req.headers["x-admin-pin"];
+    const settings = await store.getSettings();
+    if (!pin || String(pin) !== String(settings.admin_pin || "1234")) {
+      return res
+        .status(401)
+        .json({ error: "UNAUTHORIZED", message: "Invalid admin PIN" });
+    }
+    next();
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function computeSlotsForDate(dateStr) {
+  const settings = await store.getSettings();
+  let closedDays = [5];
+  try {
+    closedDays = JSON.parse(settings.closed_days || "[5]");
+  } catch {
+    closedDays = [5];
+  }
+
+  const dayOfWeek = getDayOfWeek(dateStr);
+  const isClosed = closedDays.includes(dayOfWeek);
+  const workStart = settings.work_start || "10:00";
+  const workEnd = settings.work_end || "21:00";
+  const slotMinutes = Math.max(15, Number(settings.slot_minutes) || 30);
+
+  if (isClosed) {
+    return {
+      date: dateStr,
+      closed: true,
+      workStart,
+      workEnd,
+      slotMinutes,
+      slots: [],
+    };
+  }
+
+  const bookedTimes = await store.getBookedTimesForDate(dateStr);
+  const bookedSet = new Set(bookedTimes);
+  const todayStr = getLocalTodayString();
+  const now = new Date();
+  const currentMinutes = now.getHours() * 60 + now.getMinutes();
+
+  const startMin = timeToMinutes(workStart);
+  const endMin = timeToMinutes(workEnd);
+  const slots = [];
+
+  for (let m = startMin; m < endMin; m += slotMinutes) {
+    const time = minutesToTime(m);
+    const booked = bookedSet.has(time);
+    const past =
+      dateStr < todayStr || (dateStr === todayStr && m <= currentMinutes + 15);
+    slots.push({
+      time,
+      booked,
+      past,
+      available: !booked && !past,
+    });
+  }
+
+  return {
+    date: dateStr,
+    closed: false,
+    workStart,
+    workEnd,
+    slotMinutes,
+    slots,
+  };
+}
+
+app.get("/api/health", (_req, res) => {
+  res.json({
+    ok: true,
+    database: store.getDbMode(),
+    timestamp: new Date().toISOString(),
+  });
+});
+
+app.post("/api/admin/verify", async (req, res, next) => {
+  try {
+    const { pin } = req.body || {};
+    const settings = await store.getSettings();
+    if (String(pin) === String(settings.admin_pin || "1234")) {
+      return res.json({ ok: true, database: store.getDbMode() });
+    }
+    return res.status(401).json({ ok: false, error: "INVALID_PIN" });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get("/api/settings", async (_req, res, next) => {
+  try {
+    const settings = await store.getSettings();
+    const { admin_pin: _hidden, ...publicSettings } = settings;
+    let closedDays = [5];
+    try {
+      closedDays = JSON.parse(publicSettings.closed_days || "[5]");
+    } catch {
+      closedDays = [5];
+    }
+    res.json({
+      ...publicSettings,
+      slot_minutes: Number(publicSettings.slot_minutes) || 30,
+      closed_days: closedDays,
+      database_mode: store.getDbMode(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.patch("/api/settings", requireAdmin, async (req, res, next) => {
+  try {
+    const allowedKeys = [
+      "doctor_name_ar",
+      "doctor_name_en",
+      "clinic_name_ar",
+      "clinic_name_en",
+      "work_start",
+      "work_end",
+      "slot_minutes",
+      "closed_days",
+      "whatsapp_number",
+      "clinic_phone",
+      "address_ar",
+      "address_en",
+      "admin_pin",
+    ];
+
+    const entries = [];
+    for (const key of allowedKeys) {
+      if (req.body[key] !== undefined) {
+        const val =
+          key === "closed_days" && Array.isArray(req.body[key])
+            ? JSON.stringify(req.body[key].map(Number))
+            : String(req.body[key]).trim();
+        if (key === "admin_pin" && val.length < 4) {
+          return res.status(400).json({ error: "PIN_TOO_SHORT" });
+        }
+        entries.push([key, val]);
+      }
+    }
+
+    const settings = await store.upsertSettings(entries);
+    const { admin_pin: _hidden, ...publicSettings } = settings;
+    res.json({
+      ...publicSettings,
+      slot_minutes: Number(publicSettings.slot_minutes) || 30,
+      closed_days: JSON.parse(publicSettings.closed_days || "[5]"),
+      database_mode: store.getDbMode(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get("/api/services", async (req, res, next) => {
+  try {
+    const includeInactive = req.query.all === "true";
+    const rows = await store.listServices(includeInactive);
+    res.json(rows);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post("/api/services", requireAdmin, async (req, res, next) => {
+  try {
+    const {
+      name_ar,
+      name_en,
+      description_ar = "",
+      description_en = "",
+      duration_min = 30,
+      price_egp = 0,
+    } = req.body || {};
+
+    if (!name_ar || !name_en) {
+      return res.status(400).json({ error: "MISSING_FIELDS" });
+    }
+
+    const created = await store.createService({
+      name_ar: String(name_ar).trim(),
+      name_en: String(name_en).trim(),
+      description_ar: String(description_ar).trim(),
+      description_en: String(description_en).trim(),
+      duration_min: Math.max(15, Number(duration_min) || 30),
+      price_egp: Math.max(0, Number(price_egp) || 0),
+    });
+    res.status(201).json(created);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.patch("/api/services/:id", requireAdmin, async (req, res, next) => {
+  try {
+    const patch = {};
+    if (req.body.name_ar !== undefined)
+      patch.name_ar = String(req.body.name_ar).trim();
+    if (req.body.name_en !== undefined)
+      patch.name_en = String(req.body.name_en).trim();
+    if (req.body.description_ar !== undefined)
+      patch.description_ar = String(req.body.description_ar).trim();
+    if (req.body.description_en !== undefined)
+      patch.description_en = String(req.body.description_en).trim();
+    if (req.body.duration_min !== undefined)
+      patch.duration_min = Math.max(15, Number(req.body.duration_min) || 30);
+    if (req.body.price_egp !== undefined)
+      patch.price_egp = Math.max(0, Number(req.body.price_egp) || 0);
+    if (req.body.active !== undefined) patch.active = Boolean(req.body.active);
+
+    const updated = await store.updateService(req.params.id, patch);
+    if (!updated) {
+      return res.status(404).json({ error: "NOT_FOUND" });
+    }
+    res.json(updated);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete("/api/services/:id", requireAdmin, async (req, res, next) => {
+  try {
+    const deleted = await store.deleteService(req.params.id);
+    if (!deleted) {
+      return res.status(404).json({ error: "NOT_FOUND" });
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    if (err.code === "SERVICE_IN_USE") {
+      return res.status(409).json({ error: "SERVICE_IN_USE" });
+    }
+    next(err);
+  }
+});
+
+app.get("/api/portfolio", async (_req, res, next) => {
+  try {
+    const items = await store.listPortfolioCases();
+    res.json(items);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post("/api/portfolio", requireAdmin, async (req, res, next) => {
+  try {
+    const {
+      title_ar,
+      title_en,
+      category = "cosmetic",
+      description_ar = "",
+      description_en = "",
+      before_image_url = "",
+      after_image_url = "",
+      duration_text_ar = "",
+      duration_text_en = "",
+    } = req.body || {};
+
+    if (!title_ar || !title_en) {
+      return res.status(400).json({ error: "MISSING_FIELDS" });
+    }
+
+    const created = await store.createPortfolioCase({
+      title_ar: String(title_ar).trim(),
+      title_en: String(title_en).trim(),
+      category: String(category).trim() || "cosmetic",
+      description_ar: String(description_ar).trim(),
+      description_en: String(description_en).trim(),
+      before_image_url: String(before_image_url).trim(),
+      after_image_url: String(after_image_url).trim(),
+      duration_text_ar: String(duration_text_ar).trim(),
+      duration_text_en: String(duration_text_en).trim(),
+    });
+    res.status(201).json(created);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.patch('/api/appointments/:id', requireAdmin, async (req, res, next) => {
+  try {
+    const validStatuses = ['pending', 'confirmed', 'completed', 'cancelled']
+    if (req.body.status && !validStatuses.includes(req.body.status)) {
+      return res.status(400).json({ error: 'INVALID_STATUS' })
+    }
+
+    const patch = {}
+    if (req.body.status !== undefined) patch.status = req.body.status
+    if (req.body.appointment_date !== undefined) patch.appointment_date = req.body.appointment_date
+    if (req.body.appointment_time !== undefined) patch.appointment_time = req.body.appointment_time
+    if (req.body.notes !== undefined) patch.notes = String(req.body.notes).trim()
+
+    const updated = await store.updateAppointment(req.params.id, patch)
+    if (!updated) {
+      return res.status(404).json({ error: 'NOT_FOUND' })
+    }
+
+    const queueAlerts = await store.checkAndNotifyQueueTurns(updated.appointment_date)
+    res.json({ ...updated, queueAlerts })
+  } catch (err) {
+    if (err.code === 'SLOT_ALREADY_BOOKED') {
+      return res.status(409).json({ error: 'SLOT_ALREADY_BOOKED' })
+    }
+    next(err)
+  }
+})
+
+app.delete("/api/portfolio/:id", requireAdmin, async (req, res, next) => {
+  try {
+    const deleted = await store.deletePortfolioCase(req.params.id);
+    if (!deleted) {
+      return res.status(404).json({ error: "NOT_FOUND" });
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get("/api/slots", async (req, res, next) => {
+  try {
+    const dateStr = String(req.query.date || getLocalTodayString());
+    if (!isValidDateStr(dateStr)) {
+      return res.status(400).json({ error: "INVALID_DATE" });
+    }
+    res.json(await computeSlotsForDate(dateStr));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get("/api/appointments/track", async (req, res, next) => {
+  try {
+    const query = String(
+      req.query.q || req.query.ticket || req.query.phone || "",
+    ).trim();
+    if (!query) {
+      return res.status(400).json({ error: "MISSING_FIELDS" });
+    }
+
+    const matches = await store.trackAppointments({
+      query,
+      ticket: req.query.ticket,
+      phone: req.query.phone,
+    });
+
+    if (matches.length === 0) {
+      return res.status(404).json({ error: "NOT_FOUND" });
+    }
+
+    res.json({
+      count: matches.length,
+      appointments: matches,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get("/api/appointments", requireAdmin, async (req, res, next) => {
+  try {
+    const { date, status, search } = req.query;
+    const rows = await store.listAppointments({ date, status, search });
+    res.json(rows);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post("/api/appointments", async (req, res, next) => {
+  try {
+    const {
+      patient_name,
+      patient_phone,
+      patient_email = "",
+      service_id,
+      appointment_date,
+      appointment_time,
+      notes = "",
+    } = req.body || {};
+
+    if (
+      !patient_name ||
+      !patient_phone ||
+      !service_id ||
+      !appointment_date ||
+      !appointment_time
+    ) {
+      return res.status(400).json({ error: "MISSING_FIELDS" });
+    }
+
+    const cleanPhone = String(patient_phone).replace(/\s+/g, "");
+    if (cleanPhone.length < 8) {
+      return res.status(400).json({ error: "INVALID_PHONE" });
+    }
+
+    if (!isValidDateStr(appointment_date)) {
+      return res.status(400).json({ error: "INVALID_DATE" });
+    }
+
+    const service = await store.getActiveServiceById(Number(service_id));
+    if (!service) {
+      return res.status(400).json({ error: "INVALID_SERVICE" });
+    }
+
+    const slotInfo = await computeSlotsForDate(appointment_date);
+    if (slotInfo.closed) {
+      return res.status(400).json({ error: "CLINIC_CLOSED" });
+    }
+
+    const settings = await store.getSettings();
+    const isAdminRequest =
+      req.headers["x-admin-pin"] &&
+      String(req.headers["x-admin-pin"]) ===
+        String(settings.admin_pin || "1234");
+
+    const matchingSlot = slotInfo.slots.find(
+      (s) => s.time === appointment_time,
+    );
+    if (!matchingSlot) {
+      return res.status(400).json({ error: "INVALID_SLOT" });
+    }
+    if (matchingSlot.booked) {
+      return res.status(409).json({ error: "SLOT_ALREADY_BOOKED" });
+    }
+    if (matchingSlot.past && !isAdminRequest) {
+      return res.status(400).json({ error: "SLOT_IN_PAST" });
+    }
+
+    let ticketCode = generateTicketCode();
+    while (await store.ticketExists(ticketCode)) {
+      ticketCode = generateTicketCode();
+    }
+
+    const initialStatus =
+      isAdminRequest && req.body.status === "confirmed"
+        ? "confirmed"
+        : "pending";
+
+    const created = await store.createAppointment({
+      ticket_code: ticketCode,
+      patient_name: String(patient_name).trim(),
+      patient_phone: cleanPhone,
+      patient_email: String(patient_email).trim(),
+      service_id: Number(service.id),
+      appointment_date,
+      appointment_time,
+      status: initialStatus,
+      notes: String(notes).trim(),
+    });
+
+    res.status(201).json(created);
+  } catch (err) {
+    if (err.code === "SLOT_ALREADY_BOOKED") {
+      return res.status(409).json({ error: "SLOT_ALREADY_BOOKED" });
+    }
+    next(err);
+  }
+});
+
+app.patch("/api/appointments/:id", requireAdmin, async (req, res, next) => {
+  try {
+    const validStatuses = ["pending", "confirmed", "completed", "cancelled"];
+    if (req.body.status && !validStatuses.includes(req.body.status)) {
+      return res.status(400).json({ error: "INVALID_STATUS" });
+    }
+
+    const patch = {};
+    if (req.body.status !== undefined) patch.status = req.body.status;
+    if (req.body.appointment_date !== undefined)
+      patch.appointment_date = req.body.appointment_date;
+    if (req.body.appointment_time !== undefined)
+      patch.appointment_time = req.body.appointment_time;
+    if (req.body.notes !== undefined)
+      patch.notes = String(req.body.notes).trim();
+
+    const updated = await store.updateAppointment(req.params.id, patch);
+    if (!updated) {
+      return res.status(404).json({ error: "NOT_FOUND" });
+    }
+    res.json(updated);
+  } catch (err) {
+    if (err.code === "SLOT_ALREADY_BOOKED") {
+      return res.status(409).json({ error: "SLOT_ALREADY_BOOKED" });
+    }
+    next(err);
+  }
+});
+
+app.delete("/api/appointments/:id", requireAdmin, async (req, res, next) => {
+  try {
+    const deleted = await store.deleteAppointment(req.params.id);
+    if (!deleted) {
+      return res.status(404).json({ error: "NOT_FOUND" });
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get("/api/stats", requireAdmin, async (_req, res, next) => {
+  try {
+    const stats = await store.getStats();
+    res.json(stats);
+  } catch (err) {
+    next(err);
+  }
+});
+
+if (existsSync(DIST_DIR)) {
+  app.use(express.static(DIST_DIR));
+  app.get("/{*splat}", (req, res, next) => {
+    if (req.path.startsWith("/api")) return next();
+    res.sendFile(join(DIST_DIR, "index.html"));
+  });
+}
+
+app.use((err, _req, res, _next) => {
+  console.error(err);
+  res.status(500).json({ error: "INTERNAL_ERROR" });
+});
+
+const server = app.listen(PORT, () => {
+  console.log(
+    `Dr. Mohamed El-Badrawy Clinic API (${store.getDbMode()}) running on http://localhost:${PORT}`,
+  );
+});
+
+server.on("error", (err) => {
+  if (err.code === "EADDRINUSE") {
+    console.error(
+      `Port ${PORT} is already in use. Stop the existing process first.`,
+    );
+  } else {
+    console.error("Server error:", err);
+  }
+  process.exit(1);
+});
+
+
+=== src/components/AdminDashboard.jsx ===
+import { useCallback, useEffect, useState } from 'react'
+import {
+  Lock,
+  LogOut,
+  CalendarDays,
+  BarChart3,
+  Stethoscope,
+  Settings,
+  Search,
+  Check,
+  CheckCheck,
+  XCircle,
+  Trash2,
+  MessageCircle,
+  Plus,
+  DollarSign,
+  Clock3,
+  Users,
+  Pencil,
+  Save,
+  Images,
+  Database,
+  Upload,
+} from 'lucide-react'
+import { api } from '../api/client.js'
+import StatusBadge from './StatusBadge.jsx'
+import {
+  buildPatientWhatsAppUrl,
+  formatTime12,
+  getLocalDateOffset,
+  normalizeWhatsappNumber,
+} from '../utils/format.js'
+
+function compressImageFile(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const img = new Image()
+      img.onload = () => {
+        const maxWidth = 800
+        const scale = Math.min(1, maxWidth / img.width)
+        const canvas = document.createElement('canvas')
+        canvas.width = Math.round(img.width * scale)
+        canvas.height = Math.round(img.height * scale)
+        const ctx = canvas.getContext('2d')
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+        resolve(canvas.toDataURL('image/jpeg', 0.78))
+      }
+      img.onerror = reject
+      img.src = reader.result
+    }
+    reader.onerror = reject
+    reader.readAsDataURL(file)
+  })
+}
+
+export default function AdminDashboard({
+  t,
+  lang,
+  settings,
+  onSettingsUpdated,
+  onServicesUpdated,
+  onPortfolioUpdated,
+  onNotify,
+}) {
+  const [pin, setPin] = useState(() => sessionStorage.getItem('clinic_admin_pin') || '')
+  const [pinInput, setPinInput] = useState('')
+  const [authenticated, setAuthenticated] = useState(false)
+  const [authLoading, setAuthLoading] = useState(false)
+
+  const [activeTab, setActiveTab] = useState('schedule')
+  const [appointments, setAppointments] = useState([])
+  const [stats, setStats] = useState(null)
+  const [allServices, setAllServices] = useState([])
+  const [portfolioCases, setPortfolioCases] = useState([])
+  const [loadingData, setLoadingData] = useState(false)
+
+  const [statusFilter, setStatusFilter] = useState('all')
+  const [dateFilter, setDateFilter] = useState('')
+  const [searchFilter, setSearchFilter] = useState('')
+  const [queueAlerts, setQueueAlerts] = useState([])
+
+  const [showAddModal, setShowAddModal] = useState(false)
+  const [walkIn, setWalkIn] = useState({
+    patient_name: '',
+    patient_phone: '',
+    service_id: '',
+    appointment_date: getLocalDateOffset(0),
+    appointment_time: '10:00',
+    notes: '',
+  })
+  const [walkInSlots, setWalkInSlots] = useState([])
+
+  const [newService, setNewService] = useState({
+    name_ar: '',
+    name_en: '',
+    description_ar: '',
+    description_en: '',
+    duration_min: 30,
+    price_egp: 500,
+  })
+  const [editingServiceId, setEditingServiceId] = useState(null)
+  const [editServiceForm, setEditServiceForm] = useState(null)
+
+  const [newCase, setNewCase] = useState({
+    title_ar: '',
+    title_en: '',
+    category: 'cosmetic',
+    description_ar: '',
+    description_en: '',
+    duration_text_ar: '',
+    duration_text_en: '',
+    before_image_url: '',
+    after_image_url: '',
+  })
+
+  const [settingsForm, setSettingsForm] = useState(null)
+
+  useEffect(() => {
+    if (settings) {
+      setSettingsForm({
+        clinic_name_ar: settings.clinic_name_ar || '',
+        clinic_name_en: settings.clinic_name_en || '',
+        doctor_name_ar: settings.doctor_name_ar || '',
+        doctor_name_en: settings.doctor_name_en || '',
+        work_start: settings.work_start || '10:00',
+        work_end: settings.work_end || '21:00',
+        slot_minutes: settings.slot_minutes || 30,
+        closed_days: settings.closed_days || [5],
+        clinic_phone: settings.clinic_phone || '',
+        whatsapp_number: settings.whatsapp_number || '',
+        address_ar: settings.address_ar || '',
+        address_en: settings.address_en || '',
+        admin_pin: '',
+      })
+    }
+  }, [settings])
+
+  const loadDashboardData = useCallback(
+    async (activePin) => {
+      if (!activePin) return
+      setLoadingData(true)
+      try {
+        const [appts, st, srvs, cases] = await Promise.all([
+          api.getAppointments(
+            {
+              status: statusFilter,
+              date: dateFilter,
+              search: searchFilter,
+            },
+            activePin
+          ),
+          api.getStats(activePin),
+          api.getServices(true),
+          api.getPortfolio(),
+        ])
+        setAppointments(appts)
+        setStats(st)
+        setAllServices(srvs)
+        setPortfolioCases(cases)
+        if (!walkIn.service_id && srvs.length > 0) {
+          setWalkIn((prev) => ({ ...prev, service_id: srvs[0].id }))
+        }
+      } catch (err) {
+        if (err.status === 401) {
+          sessionStorage.removeItem('clinic_admin_pin')
+          setAuthenticated(false)
+          setPin('')
+        }
+      } finally {
+        setLoadingData(false)
+      }
+    },
+    [statusFilter, dateFilter, searchFilter, walkIn.service_id]
+  )
+
+  useEffect(() => {
+    if (pin && !authenticated) {
+      api
+        .verifyAdmin(pin)
+        .then(() => setAuthenticated(true))
+        .catch(() => {
+          sessionStorage.removeItem('clinic_admin_pin')
+          setPin('')
+        })
+    }
+  }, [pin, authenticated])
+
+  useEffect(() => {
+    if (authenticated && pin) {
+      loadDashboardData(pin)
+    }
+  }, [authenticated, pin, loadDashboardData])
+
+  useEffect(() => {
+    if (!showAddModal) return
+    api
+      .getSlots(walkIn.appointment_date)
+      .then((d) => {
+        const open = (d.slots || []).filter((s) => !s.booked)
+        setWalkInSlots(open)
+        if (open.length > 0) {
+          setWalkIn((prev) => ({ ...prev, appointment_time: open[0].time }))
+        }
+      })
+      .catch(() => setWalkInSlots([]))
+  }, [showAddModal, walkIn.appointment_date])
+
+  async function handleLogin(e) {
+    e.preventDefault()
+    setAuthLoading(true)
+    try {
+      await api.verifyAdmin(pinInput.trim())
+      const validPin = pinInput.trim()
+      sessionStorage.setItem('clinic_admin_pin', validPin)
+      setPin(validPin)
+      setAuthenticated(true)
+      setPinInput('')
+    } catch {
+      onNotify(t.adminWrongPin, 'error')
+    } finally {
+      setAuthLoading(false)
+    }
+  }
+
+  function handleLogout() {
+    sessionStorage.removeItem('clinic_admin_pin')
+    setPin('')
+    setAuthenticated(false)
+  }
+
+async function handleStatusChange(id, nextStatus) {
+  try {
+    const res = await api.updateAppointment(id, { status: nextStatus }, pin)
+    onNotify(t.statusLabels[nextStatus], 'success')
+    if (res?.queueAlerts?.length > 0) {
+      setQueueAlerts(res.queueAlerts)
+    }
+    loadDashboardData(pin)
+  } catch (err) {
+    onNotify(t.errors[err.code] || t.errors.GENERIC, 'error')
+  }
+}
+
+  async function handleDelete(id) {
+    try {
+      await api.deleteAppointment(id, pin)
+      onNotify(t.actionDelete, 'success')
+      loadDashboardData(pin)
+    } catch {
+      onNotify(t.errors.GENERIC, 'error')
+    }
+  }
+
+  async function handleAddWalkIn(e) {
+    e.preventDefault()
+    try {
+      await api.createAppointment(
+        {
+          ...walkIn,
+          service_id: Number(walkIn.service_id),
+          status: 'confirmed',
+        },
+        pin
+      )
+      setShowAddModal(false)
+      setWalkIn((prev) => ({
+        ...prev,
+        patient_name: '',
+        patient_phone: '',
+        notes: '',
+      }))
+      onNotify(t.ticketSuccessTitle, 'success')
+      loadDashboardData(pin)
+    } catch (err) {
+      onNotify(t.errors[err.code] || t.errors.GENERIC, 'error')
+    }
+  }
+
+  async function handleAddService(e) {
+    e.preventDefault()
+    try {
+      await api.createService(newService, pin)
+      setNewService({
+        name_ar: '',
+        name_en: '',
+        description_ar: '',
+        description_en: '',
+        duration_min: 30,
+        price_egp: 500,
+      })
+      onNotify(t.serviceSaved, 'success')
+      await loadDashboardData(pin)
+      onServicesUpdated()
+    } catch {
+      onNotify(t.errors.GENERIC, 'error')
+    }
+  }
+
+  function startEditService(srv) {
+    setEditingServiceId(srv.id)
+    setEditServiceForm({
+      name_ar: srv.name_ar,
+      name_en: srv.name_en,
+      description_ar: srv.description_ar || '',
+      description_en: srv.description_en || '',
+      price_egp: srv.price_egp,
+      duration_min: srv.duration_min,
+    })
+  }
+
+  async function handleSaveServiceEdit(id) {
+    if (!editServiceForm) return
+    try {
+      await api.updateService(id, editServiceForm, pin)
+      setEditingServiceId(null)
+      setEditServiceForm(null)
+      onNotify(t.serviceSaved, 'success')
+      await loadDashboardData(pin)
+      onServicesUpdated()
+    } catch {
+      onNotify(t.errors.GENERIC, 'error')
+    }
+  }
+
+  async function handleToggleService(srv) {
+    try {
+      await api.updateService(srv.id, { active: !srv.active }, pin)
+      await loadDashboardData(pin)
+      onServicesUpdated()
+    } catch {
+      onNotify(t.errors.GENERIC, 'error')
+    }
+  }
+
+  async function handleDeleteService(id) {
+    try {
+      await api.deleteService(id, pin)
+      onNotify(t.actionDelete, 'success')
+      await loadDashboardData(pin)
+      onServicesUpdated()
+    } catch (err) {
+      onNotify(t.errors[err.code] || t.errors.GENERIC, 'error')
+    }
+  }
+
+  async function handleCaseImageUpload(field, file) {
+    if (!file) return
+    try {
+      const dataUrl = await compressImageFile(file)
+      setNewCase((prev) => ({ ...prev, [field]: dataUrl }))
+    } catch {
+      onNotify(t.errors.GENERIC, 'error')
+    }
+  }
+
+  async function handleAddCase(e) {
+    e.preventDefault()
+    try {
+      await api.createPortfolioCase(newCase, pin)
+      setNewCase({
+        title_ar: '',
+        title_en: '',
+        category: 'cosmetic',
+        description_ar: '',
+        description_en: '',
+        duration_text_ar: '',
+        duration_text_en: '',
+        before_image_url: '',
+        after_image_url: '',
+      })
+      onNotify(t.caseSaved, 'success')
+      await loadDashboardData(pin)
+      onPortfolioUpdated?.()
+    } catch {
+      onNotify(t.errors.GENERIC, 'error')
+    }
+  }
+
+  async function handleDeleteCase(id) {
+    try {
+      await api.deletePortfolioCase(id, pin)
+      onNotify(t.actionDelete, 'success')
+      await loadDashboardData(pin)
+      onPortfolioUpdated?.()
+    } catch {
+      onNotify(t.errors.GENERIC, 'error')
+    }
+  }
+
+  async function handleSaveSettings(e) {
+    e.preventDefault()
+    if (!settingsForm) return
+    const payload = { ...settingsForm }
+    if (!payload.admin_pin) {
+      delete payload.admin_pin
+    }
+    try {
+      const updated = await api.updateSettings(payload, pin)
+      if (payload.admin_pin) {
+        sessionStorage.setItem('clinic_admin_pin', payload.admin_pin)
+        setPin(payload.admin_pin)
+      }
+      onSettingsUpdated(updated)
+      onNotify(t.settingsSaved, 'success')
+    } catch {
+      onNotify(t.errors.GENERIC, 'error')
+    }
+  }
+
+  function toggleClosedDay(dayIdx) {
+    if (!settingsForm) return
+    const exists = settingsForm.closed_days.includes(dayIdx)
+    const nextDays = exists
+      ? settingsForm.closed_days.filter((d) => d !== dayIdx)
+      : [...settingsForm.closed_days, dayIdx]
+    setSettingsForm({ ...settingsForm, closed_days: nextDays })
+  }
+
+  if (!authenticated) {
+    return (
+      <section className="mx-auto flex min-h-[75vh] max-w-md items-center px-4 py-12">
+        <form
+          onSubmit={handleLogin}
+          className="w-full rounded-2xl border border-sky-100 bg-white p-7 shadow-xl shadow-sky-900/5"
+        >
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-sky-50 text-sky-600">
+            <Lock className="h-6 w-6" />
+          </div>
+          <h1 className="mt-4 text-center text-xl font-extrabold text-slate-900">
+            {t.adminLoginTitle}
+          </h1>
+          <p className="mt-1.5 text-center text-sm text-slate-600">{t.adminLoginSub}</p>
+
+          <div className="mt-6">
+            <label className="mb-1.5 block text-xs font-bold text-slate-700">
+              {t.adminPinLabel}
+            </label>
+            <input
+              type="password"
+              required
+              value={pinInput}
+              onChange={(e) => setPinInput(e.target.value)}
+              placeholder="••••"
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-center font-mono text-lg tracking-widest text-slate-900 outline-none focus:border-sky-500 focus:bg-white"
+            />
+          </div>
+
+          <button
+            type="submit"
+            disabled={authLoading}
+            className="mt-6 w-full rounded-xl bg-sky-600 py-3 text-sm font-extrabold text-white shadow-sm transition hover:bg-sky-700"
+          >
+            {t.adminLoginBtn}
+          </button>
+        </form>
+      </section>
+    )
+  }
+
+  const maxServiceCount = Math.max(
+    1,
+    ...(stats?.byService || []).map((item) => Number(item.count) || 0)
+  )
+  const maxDailyCount = Math.max(
+    1,
+    ...(stats?.dailyTrend || []).map((item) => Number(item.count) || 0)
+  )
+  const isSupabaseConnected = settings?.database_mode === 'supabase'
+
+  return (
+    <section className="mx-auto max-w-7xl px-4 py-8 sm:px-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-extrabold text-slate-900">{t.adminTitle}</h1>
+          <p className="text-sm text-slate-500">
+            {lang === 'ar' ? settings?.clinic_name_ar : settings?.clinic_name_en}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold ${
+              isSupabaseConnected
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                : 'border-amber-200 bg-amber-50 text-amber-800'
+            }`}
+          >
+            <Database className="h-3.5 w-3.5" />
+            <span>{isSupabaseConnected ? t.dbModeSupabase : t.dbModeSqlite}</span>
+          </span>
+
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-bold text-slate-700 transition hover:bg-slate-50"
+          >
+            <LogOut className="h-4 w-4 text-rose-500" />
+            <span>{t.adminLogout}</span>
+          </button>
+        </div>
+      </div>
+
+      {stats && (
+        <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-slate-500">{t.kpiToday}</span>
+              <CalendarDays className="h-5 w-5 text-sky-600" />
+            </div>
+            <p className="mt-2 text-3xl font-extrabold text-slate-900">{stats.todayCount}</p>
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-slate-500">{t.kpiPending}</span>
+              <Clock3 className="h-5 w-5 text-amber-500" />
+            </div>
+            <p className="mt-2 text-3xl font-extrabold text-amber-600">{stats.pendingCount}</p>
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-slate-500">{t.kpiConfirmed}</span>
+              <Users className="h-5 w-5 text-teal-600" />
+            </div>
+            <p className="mt-2 text-3xl font-extrabold text-teal-700">{stats.confirmedCount}</p>
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-slate-500">{t.kpiRevenue}</span>
+              <DollarSign className="h-5 w-5 text-sky-600" />
+            </div>
+            <p className="mt-2 text-3xl font-extrabold text-slate-900">
+              {stats.expectedRevenue.toLocaleString()}{' '}
+              <span className="text-sm font-bold text-slate-500">{t.serviceCurrency}</span>
+            </p>
+          </div>
+        </div>
+      )}
+
+      <div className="mt-6 flex flex-wrap gap-2 border-b border-slate-200 pb-3">
+        {[
+          { id: 'schedule', label: t.tabSchedule, Icon: CalendarDays },
+          { id: 'analytics', label: t.tabAnalytics, Icon: BarChart3 },
+          { id: 'services', label: t.tabServices, Icon: Stethoscope },
+          { id: 'portfolio', label: t.tabPortfolio, Icon: Images },
+          { id: 'settings', label: t.tabSettings, Icon: Settings },
+        ].map(({ id, label, Icon }) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => setActiveTab(id)}
+            className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-bold transition sm:text-sm ${
+              activeTab === id
+                ? 'bg-sky-600 text-white shadow-sm'
+                : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            <Icon className="h-4 w-4" />
+            <span>{label}</span>
+          </button>
+        ))}
+      </div>
+{queueAlerts.length > 0 && (
+  <div className="rounded-2xl border border-emerald-300 bg-emerald-50 p-4 shadow-xs">
+    <div className="flex items-center justify-between">
+      <p className="text-sm font-extrabold text-emerald-900">
+        {lang === 'ar'
+          ? 'تنبيه الدور: مرضى اقترب موعد دخولهم (أمامهم 1 أو 2)'
+          : 'Queue Alert: Patients with 1 or 2 turns ahead'}
+      </p>
+      <button
+        type="button"
+        onClick={() => setQueueAlerts([])}
+        className="text-xs font-bold text-emerald-700 hover:underline"
+      >
+        {lang === 'ar' ? 'إغلاق' : 'Dismiss'}
+      </button>
+    </div>
+
+    <div className="mt-3 space-y-2">
+      {queueAlerts.map((alert) => (
+        <div
+          key={`${alert.id}-${alert.turns_ahead}`}
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-white px-4 py-2.5"
+        >
+          <div className="text-xs sm:text-sm">
+            <span className="font-extrabold text-slate-900">{alert.patient_name}</span>{' '}
+            <span className="font-mono text-xs text-sky-700">({alert.ticket_code})</span> —{' '}
+            <span className="font-bold text-emerald-700">
+              {alert.turns_ahead === 1
+                ? lang === 'ar'
+                  ? 'أمامه مريض واحد فقط (التالي)'
+                  : '1 patient ahead (Next)'
+                : lang === 'ar'
+                  ? 'أمامه مريضان فقط'
+                  : '2 patients ahead'}
+            </span>
+            {alert.autoSent && (
+              <span className="ms-2 rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-800">
+                {lang === 'ar' ? '✓ تم الإرسال تلقائياً' : '✓ Sent automatically'}
+              </span>
+            )}
+          </div>
+
+          <a
+            href={`https://wa.me/${normalizeWhatsappNumber(alert.patient_phone)}?text=${encodeURIComponent(alert.message)}`}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white transition hover:bg-emerald-700"
+          >
+            <MessageCircle className="h-3.5 w-3.5" />
+            <span>{lang === 'ar' ? 'إرسال واتساب الآن' : 'Send WhatsApp'}</span>
+          </a>
+        </div>
+      ))}
+    </div>
+  </div>
+)}
+      {activeTab === 'schedule' && (
+        <div className="mt-6 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4">
+            <div className="flex flex-1 flex-wrap items-center gap-3">
+              <div className="relative min-w-[220px] flex-1">
+                <Search className="pointer-events-none absolute start-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  value={searchFilter}
+                  onChange={(e) => setSearchFilter(e.target.value)}
+                  placeholder={t.searchPlaceholder}
+                  className="w-full rounded-xl border border-slate-200 bg-slate-50 py-2 ps-9 pe-3 text-sm outline-none focus:border-sky-500 focus:bg-white"
+                />
+              </div>
+
+              <select
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+                className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-700 outline-none focus:border-sky-500"
+              >
+                <option value="all">{t.allStatuses}</option>
+                <option value="pending">{t.statusLabels.pending}</option>
+                <option value="confirmed">{t.statusLabels.confirmed}</option>
+                <option value="completed">{t.statusLabels.completed}</option>
+                <option value="cancelled">{t.statusLabels.cancelled}</option>
+              </select>
+
+              <input
+                type="date"
+                value={dateFilter}
+                onChange={(e) => setDateFilter(e.target.value)}
+                className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-700 outline-none focus:border-sky-500"
+              />
+
+              <button
+                type="button"
+                onClick={() =>
+                  setDateFilter(dateFilter === getLocalDateOffset(0) ? '' : getLocalDateOffset(0))
+                }
+                className={`rounded-xl px-3 py-2 text-xs font-bold transition ${
+                  dateFilter === getLocalDateOffset(0)
+                    ? 'bg-sky-600 text-white'
+                    : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                {dateFilter === getLocalDateOffset(0) ? t.allDates : t.filterToday}
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowAddModal((v) => !v)}
+              className="inline-flex items-center gap-2 rounded-xl bg-teal-600 px-4 py-2 text-xs font-bold text-white shadow-sm transition hover:bg-teal-700 sm:text-sm"
+            >
+              <Plus className="h-4 w-4" />
+              <span>{t.addBookingAdmin}</span>
+            </button>
+          </div>
+
+          {showAddModal && (
+            <form
+              onSubmit={handleAddWalkIn}
+              className="grid gap-3 rounded-2xl border border-teal-200 bg-teal-50/40 p-5 sm:grid-cols-3"
+            >
+              <input
+                type="text"
+                required
+                placeholder={t.patientNamePlaceholder}
+                value={walkIn.patient_name}
+                onChange={(e) => setWalkIn({ ...walkIn, patient_name: e.target.value })}
+                className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm outline-none"
+              />
+              <input
+                type="tel"
+                required
+                placeholder={t.patientPhonePlaceholder}
+                value={walkIn.patient_phone}
+                onChange={(e) => setWalkIn({ ...walkIn, patient_phone: e.target.value })}
+                className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm outline-none"
+              />
+              <select
+                value={walkIn.service_id}
+                onChange={(e) => setWalkIn({ ...walkIn, service_id: e.target.value })}
+                className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm outline-none"
+              >
+                {allServices
+                  .filter((s) => s.active)
+                  .map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {lang === 'ar' ? s.name_ar : s.name_en}
+                    </option>
+                  ))}
+              </select>
+              <input
+                type="date"
+                value={walkIn.appointment_date}
+                onChange={(e) => setWalkIn({ ...walkIn, appointment_date: e.target.value })}
+                className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm outline-none"
+              />
+              <select
+                value={walkIn.appointment_time}
+                onChange={(e) => setWalkIn({ ...walkIn, appointment_time: e.target.value })}
+                className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm outline-none"
+              >
+                {walkInSlots.map((slot) => (
+                  <option key={slot.time} value={slot.time}>
+                    {formatTime12(slot.time, lang)}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="submit"
+                className="rounded-xl bg-teal-600 px-4 py-2 text-sm font-bold text-white transition hover:bg-teal-700"
+              >
+                {t.submitBooking}
+              </button>
+            </form>
+          )}
+
+          <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs">
+            <div className="overflow-x-auto">
+              <table className="w-full text-start text-sm">
+                <thead className="border-b border-slate-200 bg-slate-50 text-xs font-bold text-slate-600">
+                  <tr>
+                    <th className="px-4 py-3 text-start">{t.colTicket}</th>
+                    <th className="px-4 py-3 text-start">{t.colPatient}</th>
+                    <th className="px-4 py-3 text-start">{t.colService}</th>
+                    <th className="px-4 py-3 text-start">{t.colDateTime}</th>
+                    <th className="px-4 py-3 text-start">{t.colStatus}</th>
+                    <th className="px-4 py-3 text-end">{t.colActions}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {loadingData ? (
+                    <tr>
+                      <td colSpan={6} className="py-10 text-center text-slate-400">
+                        {t.slotsLoading}
+                      </td>
+                    </tr>
+                  ) : appointments.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-10 text-center text-slate-500">
+                        {t.noAppointments}
+                      </td>
+                    </tr>
+                  ) : (
+                    appointments.map((appt) => (
+                      <tr key={appt.id} className="transition hover:bg-sky-50/40">
+                        <td className="px-4 py-3.5 font-mono text-xs font-bold text-sky-700">
+                          {appt.ticket_code}
+                        </td>
+                        <td className="px-4 py-3.5">
+                          <p className="font-bold text-slate-900">{appt.patient_name}</p>
+                          <p className="text-xs text-slate-500">{appt.patient_phone}</p>
+                        </td>
+                        <td className="px-4 py-3.5 font-medium text-slate-700">
+                          {lang === 'ar' ? appt.service_name_ar : appt.service_name_en}
+                        </td>
+                        <td className="px-4 py-3.5 text-xs font-bold text-slate-700">
+                          <div>{appt.appointment_date}</div>
+                          <div className="text-sky-700">
+                            {formatTime12(appt.appointment_time, lang)}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3.5">
+                          <StatusBadge status={appt.status} labels={t.statusLabels} />
+                        </td>
+                        <td className="px-4 py-3.5">
+                          <div className="flex items-center justify-end gap-1.5">
+                            {appt.status === 'pending' && (
+                              <button
+                                type="button"
+                                title={t.actionConfirm}
+                                onClick={() => handleStatusChange(appt.id, 'confirmed')}
+                                className="rounded-lg bg-sky-50 p-1.5 text-sky-700 transition hover:bg-sky-100"
+                              >
+                                <Check className="h-4 w-4" />
+                              </button>
+                            )}
+                            {(appt.status === 'pending' || appt.status === 'confirmed') && (
+                              <button
+                                type="button"
+                                title={t.actionComplete}
+                                onClick={() => handleStatusChange(appt.id, 'completed')}
+                                className="rounded-lg bg-teal-50 p-1.5 text-teal-700 transition hover:bg-teal-100"
+                              >
+                                <CheckCheck className="h-4 w-4" />
+                              </button>
+                            )}
+                            {appt.status !== 'cancelled' && appt.status !== 'completed' && (
+                              <button
+                                type="button"
+                                title={t.actionCancel}
+                                onClick={() => handleStatusChange(appt.id, 'cancelled')}
+                                className="rounded-lg bg-amber-50 p-1.5 text-amber-700 transition hover:bg-amber-100"
+                              >
+                                <XCircle className="h-4 w-4" />
+                              </button>
+                            )}
+                            <a
+                              href={buildPatientWhatsAppUrl({
+                                phone: appt.patient_phone,
+                                ticketCode: appt.ticket_code,
+                                patientName: appt.patient_name,
+                                date: appt.appointment_date,
+                                time: appt.appointment_time,
+                                status: t.statusLabels[appt.status],
+                                lang,
+                              })}
+                              target="_blank"
+                              rel="noreferrer"
+                              title={t.actionWhatsapp}
+                              className="rounded-lg bg-emerald-50 p-1.5 text-emerald-700 transition hover:bg-emerald-100"
+                            >
+                              <MessageCircle className="h-4 w-4" />
+                            </a>
+                            <button
+                              type="button"
+                              title={t.actionDelete}
+                              onClick={() => handleDelete(appt.id)}
+                              className="rounded-lg bg-rose-50 p-1.5 text-rose-600 transition hover:bg-rose-100"
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'analytics' && stats && (
+        <div className="mt-6 grid gap-6 lg:grid-cols-2">
+          <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs">
+            <h2 className="text-base font-extrabold text-slate-900">{t.analyticsByService}</h2>
+            <div className="mt-5 space-y-4">
+              {stats.byService.map((item) => {
+                const pct = Math.round((item.count / maxServiceCount) * 100)
+                return (
+                  <div key={item.id}>
+                    <div className="flex justify-between text-xs font-bold text-slate-700">
+                      <span>{lang === 'ar' ? item.name_ar : item.name_en}</span>
+                      <span>
+                        {item.count} {t.appointmentsUnit}
+                      </span>
+                    </div>
+                    <div className="mt-1.5 h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-sky-500 to-teal-500 transition-all"
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs">
+            <h2 className="text-base font-extrabold text-slate-900">{t.analyticsNextDays}</h2>
+            <div className="mt-6 flex h-56 items-end justify-between gap-3 border-b border-slate-100 pb-3">
+              {stats.dailyTrend.map((day) => {
+                const heightPct = Math.max(8, Math.round((day.count / maxDailyCount) * 100))
+                return (
+                  <div key={day.date} className="flex flex-1 flex-col items-center gap-2">
+                    <span className="text-xs font-extrabold text-sky-700">{day.count}</span>
+                    <div className="flex h-36 w-full items-end justify-center">
+                      <div
+                        className="w-full max-w-[36px] rounded-t-lg bg-sky-500 transition-all hover:bg-teal-500"
+                        style={{ height: `${heightPct}%` }}
+                      />
+                    </div>
+                    <span className="text-[11px] font-semibold text-slate-500">
+                      {day.date.slice(5)}
+                    </span>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'services' && (
+        <div className="mt-6 grid gap-6 lg:grid-cols-12">
+          <form
+            onSubmit={handleAddService}
+            className="space-y-3 self-start rounded-2xl border border-slate-200 bg-white p-5 shadow-xs lg:col-span-4"
+          >
+            <h2 className="text-base font-extrabold text-slate-900">{t.addServiceTitle}</h2>
+            <input
+              type="text"
+              required
+              placeholder={t.serviceNameAr}
+              value={newService.name_ar}
+              onChange={(e) => setNewService({ ...newService, name_ar: e.target.value })}
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none"
+            />
+            <input
+              type="text"
+              required
+              placeholder={t.serviceNameEn}
+              value={newService.name_en}
+              onChange={(e) => setNewService({ ...newService, name_en: e.target.value })}
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none"
+            />
+            <input
+              type="text"
+              placeholder={t.serviceDescAr}
+              value={newService.description_ar}
+              onChange={(e) => setNewService({ ...newService, description_ar: e.target.value })}
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none"
+            />
+            <input
+              type="text"
+              placeholder={t.serviceDescEn}
+              value={newService.description_en}
+              onChange={(e) => setNewService({ ...newService, description_en: e.target.value })}
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none"
+            />
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="mb-1 block text-xs font-bold text-slate-600">
+                  {t.servicePrice}
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={newService.price_egp}
+                  onChange={(e) => setNewService({ ...newService, price_egp: e.target.value })}
+                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-bold text-slate-600">
+                  {t.serviceMinutes}
+                </label>
+                <input
+                  type="number"
+                  min={15}
+                  step={15}
+                  value={newService.duration_min}
+                  onChange={(e) => setNewService({ ...newService, duration_min: e.target.value })}
+                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none"
+                />
+              </div>
+            </div>
+            <button
+              type="submit"
+              className="w-full rounded-xl bg-sky-600 py-2.5 text-sm font-bold text-white transition hover:bg-sky-700"
+            >
+              {t.addServiceBtn}
+            </button>
+          </form>
+
+          <div className="space-y-3 lg:col-span-8">
+            {allServices.map((srv) => {
+              const isEditing = editingServiceId === srv.id && editServiceForm
+              return (
+                <div
+                  key={srv.id}
+                  className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs"
+                >
+                  {isEditing ? (
+                    <div className="space-y-3">
+                      <p className="text-xs font-extrabold text-sky-700">{t.editServiceTitle}</p>
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <input
+                          type="text"
+                          value={editServiceForm.name_ar}
+                          onChange={(e) =>
+                            setEditServiceForm({ ...editServiceForm, name_ar: e.target.value })
+                          }
+                          placeholder={t.serviceNameAr}
+                          className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none"
+                        />
+                        <input
+                          type="text"
+                          value={editServiceForm.name_en}
+                          onChange={(e) =>
+                            setEditServiceForm({ ...editServiceForm, name_en: e.target.value })
+                          }
+                          placeholder={t.serviceNameEn}
+                          className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none"
+                        />
+                        <input
+                          type="text"
+                          value={editServiceForm.description_ar}
+                          onChange={(e) =>
+                            setEditServiceForm({
+                              ...editServiceForm,
+                              description_ar: e.target.value,
+                            })
+                          }
+                          placeholder={t.serviceDescAr}
+                          className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none"
+                        />
+                        <input
+                          type="text"
+                          value={editServiceForm.description_en}
+                          onChange={(e) =>
+                            setEditServiceForm({
+                              ...editServiceForm,
+                              description_en: e.target.value,
+                            })
+                          }
+                          placeholder={t.serviceDescEn}
+                          className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none"
+                        />
+                        <div>
+                          <label className="mb-1 block text-xs font-bold text-slate-600">
+                            {t.servicePrice}
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={editServiceForm.price_egp}
+                            onChange={(e) =>
+                              setEditServiceForm({ ...editServiceForm, price_egp: e.target.value })
+                            }
+                            className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none"
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-xs font-bold text-slate-600">
+                            {t.serviceMinutes}
+                          </label>
+                          <input
+                            type="number"
+                            min={15}
+                            step={5}
+                            value={editServiceForm.duration_min}
+                            onChange={(e) =>
+                              setEditServiceForm({
+                                ...editServiceForm,
+                                duration_min: e.target.value,
+                              })
+                            }
+                            className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none"
+                          />
+                        </div>
+                      </div>
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingServiceId(null)
+                            setEditServiceForm(null)
+                          }}
+                          className="rounded-lg border border-slate-200 px-4 py-1.5 text-xs font-bold text-slate-600"
+                        >
+                          {t.actionCancel}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSaveServiceEdit(srv.id)}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-bold text-white hover:bg-sky-700"
+                        >
+                          <Save className="h-3.5 w-3.5" />
+                          <span>{t.actionSave}</span>
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="max-w-lg">
+                        <h3 className="text-sm font-bold text-slate-900">
+                          {srv.name_ar} / {srv.name_en}
+                        </h3>
+                        <p className="mt-0.5 text-xs text-slate-500">
+                          {srv.price_egp} {t.serviceCurrency} • {srv.duration_min}{' '}
+                          {t.serviceDuration}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => startEditService(srv)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-bold text-sky-800 hover:bg-sky-100"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                          <span>{t.actionEdit}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handleToggleService(srv)}
+                          className={`rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                            srv.active
+                              ? 'border border-teal-200 bg-teal-50 text-teal-800 hover:bg-teal-100'
+                              : 'border border-slate-200 bg-slate-100 text-slate-600 hover:bg-slate-200'
+                          }`}
+                        >
+                          {srv.active ? t.activeLabel : t.inactiveLabel}
+                        </button>
+
+                        <button
+                          type="button"
+                          title={t.actionDelete}
+                          onClick={() => handleDeleteService(srv.id)}
+                          className="rounded-lg bg-rose-50 p-1.5 text-rose-600 hover:bg-rose-100"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'portfolio' && (
+        <div className="mt-6 grid gap-6 lg:grid-cols-12">
+          <form
+            onSubmit={handleAddCase}
+            className="space-y-3 self-start rounded-2xl border border-slate-200 bg-white p-5 shadow-xs lg:col-span-5"
+          >
+            <h2 className="text-base font-extrabold text-slate-900">{t.addCaseTitle}</h2>
+            <input
+              type="text"
+              required
+              placeholder={t.caseTitleAr}
+              value={newCase.title_ar}
+              onChange={(e) => setNewCase({ ...newCase, title_ar: e.target.value })}
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none"
+            />
+            <input
+              type="text"
+              required
+              placeholder={t.caseTitleEn}
+              value={newCase.title_en}
+              onChange={(e) => setNewCase({ ...newCase, title_en: e.target.value })}
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none"
+            />
+
+            <select
+              value={newCase.category}
+              onChange={(e) => setNewCase({ ...newCase, category: e.target.value })}
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-semibold outline-none"
+            >
+              {Object.entries(t.portfolioCategories).map(([key, label]) => (
+                <option key={key} value={key}>
+                  {label}
+                </option>
+              ))}
+            </select>
+
+            <textarea
+              rows={2}
+              placeholder={t.serviceDescAr}
+              value={newCase.description_ar}
+              onChange={(e) => setNewCase({ ...newCase, description_ar: e.target.value })}
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none"
+            />
+            <textarea
+              rows={2}
+              placeholder={t.serviceDescEn}
+              value={newCase.description_en}
+              onChange={(e) => setNewCase({ ...newCase, description_en: e.target.value })}
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none"
+            />
+
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                type="text"
+                placeholder={t.caseDurationAr}
+                value={newCase.duration_text_ar}
+                onChange={(e) => setNewCase({ ...newCase, duration_text_ar: e.target.value })}
+                className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs outline-none"
+              />
+              <input
+                type="text"
+                placeholder={t.caseDurationEn}
+                value={newCase.duration_text_en}
+                onChange={(e) => setNewCase({ ...newCase, duration_text_en: e.target.value })}
+                className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs outline-none"
+              />
+            </div>
+
+            <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+              <label className="block text-xs font-bold text-slate-700">{t.caseBeforeImg}</label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  placeholder="https://..."
+                  value={newCase.before_image_url}
+                  onChange={(e) => setNewCase({ ...newCase, before_image_url: e.target.value })}
+                  className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs outline-none"
+                />
+                <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs font-bold text-white hover:bg-slate-700">
+                  <Upload className="h-3.5 w-3.5" />
+                  <span>{t.uploadImageBtn}</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) =>
+                      handleCaseImageUpload('before_image_url', e.target.files?.[0])
+                    }
+                  />
+                </label>
+              </div>
+
+              <label className="block text-xs font-bold text-slate-700">{t.caseAfterImg}</label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  placeholder="https://..."
+                  value={newCase.after_image_url}
+                  onChange={(e) => setNewCase({ ...newCase, after_image_url: e.target.value })}
+                  className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs outline-none"
+                />
+                <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-teal-700 px-2.5 py-1.5 text-xs font-bold text-white hover:bg-teal-800">
+                  <Upload className="h-3.5 w-3.5" />
+                  <span>{t.uploadImageBtn}</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) =>
+                      handleCaseImageUpload('after_image_url', e.target.files?.[0])
+                    }
+                  />
+                </label>
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              className="w-full rounded-xl bg-sky-600 py-2.5 text-sm font-bold text-white transition hover:bg-sky-700"
+            >
+              {t.addCaseBtn}
+            </button>
+          </form>
+
+          <div className="space-y-3 lg:col-span-7">
+            {portfolioCases.map((item) => (
+              <div
+                key={item.id}
+                className="flex items-start justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-xs"
+              >
+                <div className="space-y-1">
+                  <span className="inline-block rounded-full bg-sky-50 px-2.5 py-0.5 text-[11px] font-bold text-sky-700">
+                    {t.portfolioCategories[item.category] || item.category}
+                  </span>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    {lang === 'ar' ? item.title_ar : item.title_en}
+                  </h3>
+                  <p className="text-xs text-slate-600">
+                    {lang === 'ar' ? item.description_ar : item.description_en}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => handleDeleteCase(item.id)}
+                  className="rounded-lg bg-rose-50 p-2 text-rose-600 hover:bg-rose-100"
+                >
+                  <Trash2 className="h-4 w-4" />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'settings' && settingsForm && (
+        <form
+          onSubmit={handleSaveSettings}
+          className="mt-6 max-w-3xl space-y-5 rounded-2xl border border-slate-200 bg-white p-6 shadow-xs"
+        >
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">
+                {lang === 'ar' ? 'اسم العيادة (عربي)' : 'Clinic Name (Arabic)'}
+              </label>
+              <input
+                type="text"
+                value={settingsForm.clinic_name_ar}
+                onChange={(e) =>
+                  setSettingsForm({ ...settingsForm, clinic_name_ar: e.target.value })
+                }
+                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">
+                {lang === 'ar' ? 'اسم العيادة (إنجليزي)' : 'Clinic Name (English)'}
+              </label>
+              <input
+                type="text"
+                value={settingsForm.clinic_name_en}
+                onChange={(e) =>
+                  setSettingsForm({ ...settingsForm, clinic_name_en: e.target.value })
+                }
+                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">
+                {lang === 'ar' ? 'رقم المتابعة الظاهر للمريض' : 'Public Follow-Up Phone'}
+              </label>
+              <input
+                type="text"
+                value={settingsForm.clinic_phone}
+                onChange={(e) => setSettingsForm({ ...settingsForm, clinic_phone: e.target.value })}
+                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">
+                {lang === 'ar' ? 'رقم واتساب العيادة (مع كود الدولة)' : 'WhatsApp Number'}
+              </label>
+              <input
+                type="text"
+                value={settingsForm.whatsapp_number}
+                onChange={(e) =>
+                  setSettingsForm({ ...settingsForm, whatsapp_number: e.target.value })
+                }
+                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">
+                {lang === 'ar' ? 'بداية العمل' : 'Work Start'}
+              </label>
+              <input
+                type="time"
+                value={settingsForm.work_start}
+                onChange={(e) => setSettingsForm({ ...settingsForm, work_start: e.target.value })}
+                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">
+                {lang === 'ar' ? 'نهاية العمل' : 'Work End'}
+              </label>
+              <input
+                type="time"
+                value={settingsForm.work_end}
+                onChange={(e) => setSettingsForm({ ...settingsForm, work_end: e.target.value })}
+                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">
+                {lang === 'ar' ? 'العنوان (عربي)' : 'Address (Arabic)'}
+              </label>
+              <input
+                type="text"
+                value={settingsForm.address_ar}
+                onChange={(e) => setSettingsForm({ ...settingsForm, address_ar: e.target.value })}
+                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">
+                {lang === 'ar' ? 'تغيير رمز PIN (اختياري)' : 'New Admin PIN (Optional)'}
+              </label>
+              <input
+                type="password"
+                value={settingsForm.admin_pin}
+                onChange={(e) => setSettingsForm({ ...settingsForm, admin_pin: e.target.value })}
+                placeholder="••••"
+                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="mb-2 block text-xs font-bold text-slate-700">{t.closedOnLabel}</label>
+            <div className="flex flex-wrap gap-2">
+              {t.weekdays.map((dayName, idx) => {
+                const isClosed = settingsForm.closed_days.includes(idx)
+                return (
+                  <button
+                    key={dayName}
+                    type="button"
+                    onClick={() => toggleClosedDay(idx)}
+                    className={`rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                      isClosed
+                        ? 'bg-rose-600 text-white'
+                        : 'border border-slate-200 bg-slate-50 text-slate-700'
+                    }`}
+                  >
+                    {dayName}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            className="rounded-xl bg-sky-600 px-6 py-2.5 text-sm font-bold text-white transition hover:bg-sky-700"
+          >
+            {t.saveSettingsBtn}
+          </button>
+        </form>
+      )}
+    </section>
+  )
+}
+
+
+=== src/utils/format.js ===
+export function getLocalDateOffset(days = 0) {
+  const d = new Date()
+  d.setDate(d.getDate() + days)
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+export function formatTime12(hhmm, lang = 'ar') {
+  if (!hhmm) return ''
+  const [hStr, mStr] = hhmm.split(':')
+  const h = Number(hStr)
+  const suffix = h >= 12 ? (lang === 'ar' ? 'م' : 'PM') : lang === 'ar' ? 'ص' : 'AM'
+  const h12 = h % 12 === 0 ? 12 : h % 12
+  return `${h12}:${mStr} ${suffix}`
+}
+
+export function normalizeWhatsappNumber(phone) {
+  const digits = String(phone || '').replace(/\D/g, '')
+  if (!digits) return ''
+  if (digits.startsWith('05') && digits.length === 10) {
+    return `966${digits.slice(1)}`
+  }
+  if (digits.startsWith('5') && digits.length === 9) {
+    return `966${digits}`
+  }
+  if (digits.startsWith('00')) {
+    return digits.slice(2)
+  }
+  return digits
+}
+
+export function buildClinicWhatsAppUrl({
+  whatsappNumber,
+  ticketCode,
+  patientName,
+  serviceName,
+  date,
+  time,
+  lang,
+}) {
+  const cleanNumber = normalizeWhatsappNumber(whatsappNumber)
+  const text =
+    lang === 'ar'
+      ? `مرحباً عيادة د. محمد البدراوي للأسنان، أود تأكيد حجزي:\nرقم التذكرة: ${ticketCode}\nالاسم: ${patientName}\nالخدمة: ${serviceName}\nالتاريخ: ${date}\nالوقت: ${formatTime12(time, 'ar')}`
+      : `Hello Dr. Mohamed El-Badrawy Dental Clinic, I would like to confirm my booking:\nTicket: ${ticketCode}\nName: ${patientName}\nService: ${serviceName}\nDate: ${date}\nTime: ${formatTime12(time, 'en')}`
+  return `https://wa.me/${cleanNumber}?text=${encodeURIComponent(text)}`
+}
+
+export function buildPatientWhatsAppUrl({ phone, ticketCode, patientName, date, time, status, lang }) {
+  const cleanNumber = normalizeWhatsappNumber(phone)
+  const text =
+    lang === 'ar'
+      ? `مرحباً ${patientName}، رسالة من عيادة د. محمد البدراوي للأسنان بخصوص حجزكم رقم (${ticketCode}) بتاريخ ${date} الساعة ${formatTime12(time, 'ar')}. حالة الحجز: ${status}.`
+      : `Hello ${patientName}, update from Dr. Mohamed El-Badrawy Dental Clinic regarding ticket (${ticketCode}) on ${date} at ${formatTime12(time, 'en')}. Status: ${status}.`
+  return `https://wa.me/${cleanNumber}?text=${encodeURIComponent(text)}`
+}
+
