@@ -1,7 +1,6 @@
 import { useState } from 'react'
 import {
   Stethoscope,
-  LayoutDashboard,
   Globe,
   ArrowLeft,
   PhoneCall,
@@ -137,16 +136,7 @@ export default function Navbar({
             <span>{t.langSwitch}</span>
           </button>
 
-          {view !== 'admin' ? (
-            <button
-              type="button"
-              onClick={() => handleSwitchView('admin')}
-              className="hidden items-center gap-2 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-bold text-white shadow-sm transition hover:bg-slate-800 md:inline-flex md:text-sm"
-            >
-              <LayoutDashboard className="h-4 w-4 text-teal-400" />
-              <span>{t.navAdmin}</span>
-            </button>
-          ) : (
+          {view === 'admin' && (
             <button
               type="button"
               onClick={() => handleSwitchView('patient')}
@@ -203,17 +193,6 @@ export default function Navbar({
               className="rounded-xl px-3 py-2.5 text-start transition hover:bg-sky-50 hover:text-sky-700"
             >
               {t.navTrack}
-            </button>
-
-            <div className="my-1 border-t border-slate-100" />
-
-            <button
-              type="button"
-              onClick={() => handleSwitchView('admin')}
-              className="flex items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-bold text-white shadow-sm transition hover:bg-slate-800"
-            >
-              <LayoutDashboard className="h-4 w-4 text-teal-400" />
-              <span>{t.navAdmin}</span>
             </button>
           </div>
         </div>

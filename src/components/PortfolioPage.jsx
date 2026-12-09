@@ -1,6 +1,31 @@
 import { useState } from 'react'
 import { Sparkles, Clock, CalendarCheck2, Layers } from 'lucide-react'
 
+const LEGACY_KEYWORDS = {
+  whitening: ['whitening', 'تبييض'],
+  implant: ['implant', 'زراعة'],
+  filling: ['filling', 'composite', 'حشو'],
+  ortho: ['ortho', 'تقويم'],
+  endo: ['root canal', 'endo', 'جذور', 'عصب'],
+  cosmetic: ['veneer', 'cosmetic', 'تجميل', 'عدسات'],
+}
+
+function resolveServiceForCase(catValue, services) {
+  const strVal = String(catValue || '')
+  const byId = services.find((s) => String(s.id) === strVal)
+  if (byId) return byId
+
+  const keywords = LEGACY_KEYWORDS[strVal]
+  if (keywords) {
+    const byKeyword = services.find((s) => {
+      const text = `${s.name_ar} ${s.name_en}`.toLowerCase()
+      return keywords.some((kw) => text.includes(kw))
+    })
+    if (byKeyword) return byKeyword
+  }
+  return null
+}
+
 function BeforeAfterViewer({ item, t }) {
   const [mode, setMode] = useState('split')
   const hasBefore = Boolean(item.before_image_url)
@@ -85,12 +110,17 @@ function BeforeAfterViewer({ item, t }) {
   )
 }
 
-export default function PortfolioPage({ t, lang, cases, onBookClick }) {
-  const [category, setCategory] = useState('all')
+export default function PortfolioPage({ t, lang, cases, services = [], onBookClick }) {
+  const [selectedService, setSelectedService] = useState('all')
 
-  const categories = ['all', ...Object.keys(t.portfolioCategories)]
   const filtered =
-    category === 'all' ? cases : cases.filter((c) => c.category === category)
+    selectedService === 'all'
+      ? cases
+      : cases.filter((c) => {
+          const matched = resolveServiceForCase(c.category, services)
+          const resolvedId = matched ? String(matched.id) : String(c.category)
+          return resolvedId === String(selectedService)
+        })
 
   return (
     <section className="mx-auto max-w-7xl px-4 py-12 sm:px-6 sm:py-16">
@@ -110,7 +140,7 @@ export default function PortfolioPage({ t, lang, cases, onBookClick }) {
 
         <button
           type="button"
-          onClick={onBookClick}
+          onClick={() => onBookClick(selectedService !== 'all' ? selectedService : null)}
           className="inline-flex items-center gap-2 rounded-xl bg-sky-600 px-5 py-3 text-sm font-bold text-white shadow-sm transition hover:bg-sky-700"
         >
           <CalendarCheck2 className="h-4 w-4" />
@@ -119,20 +149,35 @@ export default function PortfolioPage({ t, lang, cases, onBookClick }) {
       </div>
 
       <div className="mt-8 flex flex-wrap gap-2">
-        {categories.map((cat) => (
-          <button
-            key={cat}
-            type="button"
-            onClick={() => setCategory(cat)}
-            className={`rounded-xl px-4 py-2 text-xs font-bold transition ${
-              category === cat
-                ? 'bg-sky-600 text-white shadow-xs'
-                : 'border border-slate-200 bg-white text-slate-700 hover:bg-sky-50'
-            }`}
-          >
-            {cat === 'all' ? t.portfolioAll : t.portfolioCategories[cat] || cat}
-          </button>
-        ))}
+        <button
+          type="button"
+          onClick={() => setSelectedService('all')}
+          className={`rounded-xl px-4 py-2 text-xs font-bold transition ${
+            selectedService === 'all'
+              ? 'bg-sky-600 text-white shadow-xs'
+              : 'border border-slate-200 bg-white text-slate-700 hover:bg-sky-50'
+          }`}
+        >
+          {t.portfolioAll}
+        </button>
+
+        {services.map((srv) => {
+          const active = String(selectedService) === String(srv.id)
+          return (
+            <button
+              key={srv.id}
+              type="button"
+              onClick={() => setSelectedService(String(srv.id))}
+              className={`rounded-xl px-4 py-2 text-xs font-bold transition ${
+                active
+                  ? 'bg-sky-600 text-white shadow-xs'
+                  : 'border border-slate-200 bg-white text-slate-700 hover:bg-sky-50'
+              }`}
+            >
+              {lang === 'ar' ? srv.name_ar : srv.name_en}
+            </button>
+          )
+        })}
       </div>
 
       <div className="mt-8 grid gap-6 md:grid-cols-2">
@@ -140,7 +185,12 @@ export default function PortfolioPage({ t, lang, cases, onBookClick }) {
           const title = lang === 'ar' ? item.title_ar : item.title_en
           const desc = lang === 'ar' ? item.description_ar : item.description_en
           const dur = lang === 'ar' ? item.duration_text_ar : item.duration_text_en
-          const catLabel = t.portfolioCategories[item.category] || item.category
+          const matchedSrv = resolveServiceForCase(item.category, services)
+          const catLabel = matchedSrv
+            ? lang === 'ar'
+              ? matchedSrv.name_ar
+              : matchedSrv.name_en
+            : t.portfolioCategories?.[item.category] || item.category
 
           return (
             <article

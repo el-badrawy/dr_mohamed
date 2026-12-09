@@ -105,7 +105,7 @@ export default function AdminDashboard({
   const [newCase, setNewCase] = useState({
     title_ar: '',
     title_en: '',
-    category: 'cosmetic',
+    category: '',
     description_ar: '',
     description_en: '',
     duration_text_ar: '',
@@ -136,7 +136,7 @@ export default function AdminDashboard({
     }
   }, [settings])
 
-  const loadDashboardData = useCallback(
+const loadDashboardData = useCallback(
     async (activePin) => {
       if (!activePin) return
       setLoadingData(true)
@@ -158,8 +158,15 @@ export default function AdminDashboard({
         setStats(st)
         setAllServices(srvs)
         setPortfolioCases(cases)
-        if (!walkIn.service_id && srvs.length > 0) {
-          setWalkIn((prev) => ({ ...prev, service_id: srvs[0].id }))
+
+        const activeSrvs = srvs.filter((s) => s.active)
+        if (activeSrvs.length > 0) {
+          setWalkIn((prev) =>
+            prev.service_id ? prev : { ...prev, service_id: activeSrvs[0].id }
+          )
+          setNewCase((prev) =>
+            prev.category ? prev : { ...prev, category: String(activeSrvs[0].id) }
+          )
         }
       } catch (err) {
         if (err.status === 401) {
@@ -171,7 +178,7 @@ export default function AdminDashboard({
         setLoadingData(false)
       }
     },
-    [statusFilter, dateFilter, searchFilter, walkIn.service_id]
+    [statusFilter, dateFilter, searchFilter]
   )
 
   useEffect(() => {
@@ -354,14 +361,15 @@ async function handleStatusChange(id, nextStatus) {
     }
   }
 
-  async function handleAddCase(e) {
+async function handleAddCase(e) {
     e.preventDefault()
     try {
       await api.createPortfolioCase(newCase, pin)
+      const firstActiveId = allServices.find((s) => s.active)?.id
       setNewCase({
         title_ar: '',
         title_en: '',
-        category: 'cosmetic',
+        category: firstActiveId ? String(firstActiveId) : '',
         description_ar: '',
         description_en: '',
         duration_text_ar: '',
@@ -466,7 +474,7 @@ async function handleStatusChange(id, nextStatus) {
     1,
     ...(stats?.dailyTrend || []).map((item) => Number(item.count) || 0)
   )
-  const isSupabaseConnected = settings?.database_mode === 'supabase'
+  // const isSupabaseConnected = settings?.database_mode === 'supabase'
 
   return (
     <section className="mx-auto max-w-7xl px-4 py-8 sm:px-6">
@@ -478,7 +486,7 @@ async function handleStatusChange(id, nextStatus) {
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        {/* <div className="flex flex-wrap items-center gap-2.5">
           <span
             className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold ${
               isSupabaseConnected
@@ -498,7 +506,7 @@ async function handleStatusChange(id, nextStatus) {
             <LogOut className="h-4 w-4 text-rose-500" />
             <span>{t.adminLogout}</span>
           </button>
-        </div>
+        </div> */}
       </div>
 
       {stats && (
@@ -1162,17 +1170,25 @@ async function handleStatusChange(id, nextStatus) {
               className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none"
             />
 
-            <select
-              value={newCase.category}
-              onChange={(e) => setNewCase({ ...newCase, category: e.target.value })}
-              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-semibold outline-none"
-            >
-              {Object.entries(t.portfolioCategories).map(([key, label]) => (
-                <option key={key} value={key}>
-                  {label}
-                </option>
-              ))}
-            </select>
+            <div>
+  <label className="mb-1 block text-xs font-bold text-slate-600">
+    {t.caseCategory}
+  </label>
+  <select
+    required
+    value={newCase.category}
+    onChange={(e) => setNewCase({ ...newCase, category: e.target.value })}
+    className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-semibold outline-none"
+  >
+    {allServices
+      .filter((s) => s.active)
+      .map((srv) => (
+        <option key={srv.id} value={String(srv.id)}>
+          {lang === 'ar' ? srv.name_ar : srv.name_en}
+        </option>
+      ))}
+  </select>
+</div>
 
             <textarea
               rows={2}
@@ -1262,7 +1278,7 @@ async function handleStatusChange(id, nextStatus) {
             </button>
           </form>
 
-          <div className="space-y-3 lg:col-span-7">
+         <div className="space-y-3 lg:col-span-7">
             {portfolioCases.map((item) => (
               <div
                 key={item.id}
@@ -1270,7 +1286,11 @@ async function handleStatusChange(id, nextStatus) {
               >
                 <div className="space-y-1">
                   <span className="inline-block rounded-full bg-sky-50 px-2.5 py-0.5 text-[11px] font-bold text-sky-700">
-                    {t.portfolioCategories[item.category] || item.category}
+                    {(() => {
+                      const srv = allServices.find((s) => String(s.id) === String(item.category))
+                      if (srv) return lang === 'ar' ? srv.name_ar : srv.name_en
+                      return t.portfolioCategories[item.category] || item.category
+                    })()}
                   </span>
                   <h3 className="text-sm font-bold text-slate-900">
                     {lang === 'ar' ? item.title_ar : item.title_en}

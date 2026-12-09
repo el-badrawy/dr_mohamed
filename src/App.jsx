@@ -11,9 +11,14 @@ import AdminDashboard from './components/AdminDashboard.jsx'
 import Footer from './components/Footer.jsx'
 import Toast from './components/Toast.jsx'
 
+function isAdminRoute() {
+  const path = window.location.pathname.replace(/\/+$/, '').toLowerCase()
+  return path === '/admin' || window.location.hash.toLowerCase() === '#admin'
+}
+
 export default function App() {
   const [lang, setLang] = useState(() => localStorage.getItem('clinic_lang') || 'ar')
-  const [view, setView] = useState('patient')
+  const [view, setView] = useState(() => (isAdminRoute() ? 'admin' : 'patient'))
   const [settings, setSettings] = useState(null)
   const [services, setServices] = useState([])
   const [portfolioCases, setPortfolioCases] = useState([])
@@ -25,6 +30,22 @@ export default function App() {
   const [toasts, setToasts] = useState([])
 
   const t = translations[lang] || translations.ar
+
+  const handleChangeView = useCallback((nextView) => {
+    setView(nextView)
+    const targetPath = nextView === 'admin' ? '/admin' : '/'
+    if (window.location.pathname !== targetPath || window.location.hash) {
+      window.history.pushState({}, '', targetPath)
+    }
+  }, [])
+
+  useEffect(() => {
+    const onPopState = () => {
+      setView(isAdminRoute() ? 'admin' : 'patient')
+    }
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [])
 
   useEffect(() => {
     document.documentElement.lang = lang
@@ -69,13 +90,16 @@ export default function App() {
     setLastTicket(ticketCode)
   }, [])
 
-  const handleJumpToTrack = useCallback((query) => {
-    setView('patient')
-    setTrackPrefill(query)
-    setTimeout(() => {
-      document.getElementById('track')?.scrollIntoView({ behavior: 'smooth' })
-    }, 80)
-  }, [])
+  const handleJumpToTrack = useCallback(
+    (query) => {
+      handleChangeView('patient')
+      setTrackPrefill(query)
+      setTimeout(() => {
+        document.getElementById('track')?.scrollIntoView({ behavior: 'smooth' })
+      }, 80)
+    },
+    [handleChangeView]
+  )
 
   const clinicName =
     lang === 'ar'
@@ -89,7 +113,7 @@ export default function App() {
         lang={lang}
         onToggleLang={() => setLang((prev) => (prev === 'ar' ? 'en' : 'ar'))}
         view={view}
-        onChangeView={setView}
+        onChangeView={handleChangeView}
         clinicName={clinicName}
         clinicPhone={settings?.clinic_phone}
         lastTicket={lastTicket}
@@ -104,7 +128,7 @@ export default function App() {
               lang={lang}
               settings={settings}
               onOpenPortfolio={() => {
-                setView('portfolio')
+                handleChangeView('portfolio')
                 window.scrollTo({ top: 0, behavior: 'smooth' })
               }}
             />
@@ -139,8 +163,10 @@ export default function App() {
             t={t}
             lang={lang}
             cases={portfolioCases}
-            onBookClick={() => {
-              setView('patient')
+            services={services}
+            onBookClick={(serviceId) => {
+              if (serviceId) setSelectedServiceId(Number(serviceId))
+              handleChangeView('patient')
               setTimeout(() => {
                 document.getElementById('booking')?.scrollIntoView({ behavior: 'smooth' })
               }, 80)
