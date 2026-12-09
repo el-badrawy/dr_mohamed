@@ -39,10 +39,10 @@ export default function Hero({ t, lang, settings, onOpenPortfolio }) {
             {t.heroSubtitle}
           </p>
 
-          <div className="flex flex-wrap items-center gap-3 pt-1">
+<div className="flex flex-col gap-2.5 pt-1 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
             <a
               href="#booking"
-              className="inline-flex items-center gap-2 rounded-xl bg-sky-600 px-6 py-3.5 text-sm font-bold text-white shadow-md shadow-sky-600/20 transition hover:bg-sky-700"
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-sky-600 px-6 py-3.5 text-sm font-bold text-white shadow-md shadow-sky-600/20 transition hover:bg-sky-700 sm:w-auto"
             >
               <CalendarCheck2 className="h-4 w-4" />
               <span>{t.heroCtaBook}</span>
@@ -51,7 +51,7 @@ export default function Hero({ t, lang, settings, onOpenPortfolio }) {
             <button
               type="button"
               onClick={onOpenPortfolio}
-              className="inline-flex items-center gap-2 rounded-xl border border-teal-200 bg-teal-50 px-5 py-3.5 text-sm font-bold text-teal-800 transition hover:bg-teal-100"
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-teal-200 bg-teal-50 px-5 py-3.5 text-sm font-bold text-teal-800 transition hover:bg-teal-100 sm:w-auto"
             >
               <Images className="h-4 w-4 text-teal-700" />
               <span>{t.heroCtaPortfolio}</span>
@@ -59,7 +59,7 @@ export default function Hero({ t, lang, settings, onOpenPortfolio }) {
 
             <a
               href="#track"
-              className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-5 py-3.5 text-sm font-bold text-slate-700 transition hover:border-sky-300 hover:bg-sky-50 hover:text-sky-800"
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-5 py-3.5 text-sm font-bold text-slate-700 transition hover:border-sky-300 hover:bg-sky-50 hover:text-sky-800 sm:w-auto"
             >
               <Search className="h-4 w-4 text-sky-600" />
               <span>{t.heroCtaTrack}</span>

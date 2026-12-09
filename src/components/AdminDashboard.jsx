@@ -540,7 +540,7 @@ async function handleStatusChange(id, nextStatus) {
         </div>
       )}
 
-      <div className="mt-6 flex flex-wrap gap-2 border-b border-slate-200 pb-3">
+      <div className="mt-6 flex gap-2 overflow-x-auto border-b border-slate-200 pb-3 sm:flex-wrap">
         {[
           { id: 'schedule', label: t.tabSchedule, Icon: CalendarDays },
           { id: 'analytics', label: t.tabAnalytics, Icon: BarChart3 },
@@ -618,11 +618,11 @@ async function handleStatusChange(id, nextStatus) {
     </div>
   </div>
 )}
-      {activeTab === 'schedule' && (
+{activeTab === 'schedule' && (
         <div className="mt-6 space-y-5">
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4">
-            <div className="flex flex-1 flex-wrap items-center gap-3">
-              <div className="relative min-w-[220px] flex-1">
+          <div className="flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 lg:flex-row lg:items-center lg:justify-between">
+            <div className="flex flex-1 flex-wrap items-center gap-2.5 sm:gap-3">
+              <div className="relative w-full sm:min-w-[220px] sm:flex-1">
                 <Search className="pointer-events-none absolute start-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                 <input
                   type="text"
@@ -636,7 +636,7 @@ async function handleStatusChange(id, nextStatus) {
               <select
                 value={statusFilter}
                 onChange={(e) => setStatusFilter(e.target.value)}
-                className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-700 outline-none focus:border-sky-500"
+                className="min-w-[130px] flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-700 outline-none focus:border-sky-500 sm:flex-initial"
               >
                 <option value="all">{t.allStatuses}</option>
                 <option value="pending">{t.statusLabels.pending}</option>
@@ -649,7 +649,7 @@ async function handleStatusChange(id, nextStatus) {
                 type="date"
                 value={dateFilter}
                 onChange={(e) => setDateFilter(e.target.value)}
-                className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-700 outline-none focus:border-sky-500"
+                className="min-w-[140px] flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-700 outline-none focus:border-sky-500 sm:flex-initial"
               />
 
               <button
@@ -657,7 +657,7 @@ async function handleStatusChange(id, nextStatus) {
                 onClick={() =>
                   setDateFilter(dateFilter === getLocalDateOffset(0) ? '' : getLocalDateOffset(0))
                 }
-                className={`rounded-xl px-3 py-2 text-xs font-bold transition ${
+                className={`w-full rounded-xl px-3 py-2 text-xs font-bold transition sm:w-auto ${
                   dateFilter === getLocalDateOffset(0)
                     ? 'bg-sky-600 text-white'
                     : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
@@ -670,7 +670,7 @@ async function handleStatusChange(id, nextStatus) {
             <button
               type="button"
               onClick={() => setShowAddModal((v) => !v)}
-              className="inline-flex items-center gap-2 rounded-xl bg-teal-600 px-4 py-2 text-xs font-bold text-white shadow-sm transition hover:bg-teal-700 sm:text-sm"
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-teal-600 px-4 py-2.5 text-xs font-bold text-white shadow-sm transition hover:bg-teal-700 sm:w-auto sm:py-2 sm:text-sm"
             >
               <Plus className="h-4 w-4" />
               <span>{t.addBookingAdmin}</span>
